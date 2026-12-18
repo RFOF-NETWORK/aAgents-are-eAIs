@@ -1,0 +1,1408 @@
+import {
+  buildLineDiff,
+  extractBestMatchingWindow,
+} from '../../shared/similarity';
+import type { HistoryEntry } from '../components/HistoryView';
+import type {
+  AccountVaultInfo,
+  AgentChatMessage,
+  AgentSseEvent,
+  AgentStepEvent,
+  AuthUser,
+  ChainActionType,
+  ChainBlock,
+  ChainLedgerStatus,
+  ChainNetworkId,
+  CustomAgentProfile,
+  DocsLedgerState,
+  DynamicButtonSiteItem,
+  EcosystemPublicStats,
+  EnvironmentReadiness,
+  FolderFileItem,
+  GovernanceCatalogState,
+  LanguageOption,
+  PqcStrategyId,
+  ScanMatch,
+  ScanResponse,
+  ScanSourceMode,
+  ScanTargetType,
+  StoreAgentApp,
+  SystemEvolutionCycle,
+  SystemEvolutionPillar,
+  SystemEvolutionState,
+  TargetSearchHit,
+  UserWorkspaceData,
+} from '../types/scanner';
+
+export type BackendPreference = 'auto' | 'serverfull' | 'serverless' | 'offline';
+export type RuntimeTarget = 'serverfull' | 'serverless' | 'offline';
+
+export interface DualBackendConfig {
+  preference: BackendPreference;
+  serverlessUrl: string;
+  sessionToken: string;
+  sessionId: string;
+  githubToken: string;
+  authToken?: string;
+}
+
+export interface SessionInitResult {
+  sessionId: string;
+  sessionToken: string;
+  runtime: RuntimeTarget;
+  storeMode: string;
+}
+
+export function sanitizeBaseUrl(raw: string): string | null {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const isLocal =
+      parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+    if (parsed.protocol === 'https:' || (parsed.protocol === 'http:' && isLocal)) {
+      return parsed.origin + parsed.pathname.replace(/\/+$/, '');
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveCandidateBases(config: DualBackendConfig): Array<{
+  label: 'serverfull' | 'serverless';
+  baseUrl: string;
+}> {
+  const cleanServerless = sanitizeBaseUrl(config.serverlessUrl) || '';
+  const serverfullEntry = { label: 'serverfull' as const, baseUrl: '' };
+  const serverlessEntry = cleanServerless
+    ? { label: 'serverless' as const, baseUrl: cleanServerless }
+    : null;
+
+  if (config.preference === 'serverless') {
+    return serverlessEntry ? [serverlessEntry, serverfullEntry] : [serverfullEntry];
+  }
+  if (config.preference === 'serverfull' || config.preference === 'auto') {
+    return serverlessEntry ? [serverfullEntry, serverlessEntry] : [serverfullEntry];
+  }
+  return [];
+}
+
+function buildAuthHeaders(config: DualBackendConfig, json = true): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (json) headers['Content-Type'] = 'application/json';
+  if (config.sessionToken) headers['X-Session-Token'] = config.sessionToken;
+  if (config.authToken) headers['Authorization'] = `Bearer ${config.authToken}`;
+  if (config.githubToken.trim()) headers['X-GitHub-Token'] = config.githubToken.trim();
+  return headers;
+}
+
+export async function fetchWithDualFailover(
+  path: string,
+  init: RequestInit,
+  config: DualBackendConfig
+): Promise<{
+  response: Response;
+  runtime: 'serverfull' | 'serverless';
+  sessionId?: string;
+  sessionToken?: string;
+}> {
+  const candidates = resolveCandidateBases(config);
+  let lastError: unknown = null;
+
+  for (const candidate of candidates) {
+    const targetUrl = `${candidate.baseUrl}${path}`;
+    try {
+      const res = await fetch(targetUrl, init);
+      // Failover on gateway/server errors or missing route (5xx or 404 on sibling)
+      if (res.status >= 500 || (candidates.length > 1 && res.status === 404)) {
+        lastError = new Error(`Backend (${candidate.label}) antwortete mit Status ${res.status}`);
+        continue;
+      }
+
+      const headerMode = res.headers.get('x-runtime-mode');
+      const runtime: 'serverfull' | 'serverless' =
+        headerMode === 'serverless' || candidate.label === 'serverless'
+          ? 'serverless'
+          : 'serverfull';
+
+      return {
+        response: res,
+        runtime,
+        sessionId: res.headers.get('x-session-id') || undefined,
+        sessionToken: res.headers.get('x-session-token') || undefined,
+      };
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error('Kein Online-Backend erreichbar.');
+}
+
+export async function initOrSyncSession(
+  config: DualBackendConfig,
+  options?: { forceNew?: boolean }
+): Promise<SessionInitResult> {
+  if (config.preference === 'offline' || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+    return {
+      sessionId: options?.forceNew ? crypto.randomUUID() : config.sessionId || crypto.randomUUID(),
+      sessionToken: options?.forceNew ? '' : config.sessionToken,
+      runtime: 'offline',
+      storeMode: 'browser-offline',
+    };
+  }
+
+  const effectiveConfig: DualBackendConfig = options?.forceNew
+    ? { ...config, sessionToken: '', sessionId: '' }
+    : config;
+
+  const headers = buildAuthHeaders(effectiveConfig, false);
+  if (options?.forceNew) {
+    headers['X-Manual-Generate'] = 'true';
+  }
+
+  const { response, runtime, sessionId, sessionToken } = await fetchWithDualFailover(
+    '/api/sessions',
+    {
+      method: 'POST',
+      headers,
+    },
+    effectiveConfig
+  );
+
+  const data = (await response.json()) as {
+    sessionId?: string;
+    sessionToken?: string;
+    storeMode?: string;
+    error?: string;
+  };
+
+  if (!response.ok) {
+    throw new Error(data.error || `Session-Anfrage fehlgeschlagen (${response.status}).`);
+  }
+
+  return {
+    sessionId: data.sessionId || sessionId || effectiveConfig.sessionId || crypto.randomUUID(),
+    sessionToken: data.sessionToken || sessionToken || effectiveConfig.sessionToken,
+    runtime,
+    storeMode: data.storeMode || 'signed-memory',
+  };
+}
+
+export async function fetchEnvironmentReadiness(
+  config: DualBackendConfig
+): Promise<EnvironmentReadiness> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/health',
+    {
+      method: 'GET',
+      headers: buildAuthHeaders(config, false),
+    },
+    config
+  );
+  const data = (await response.json()) as Partial<EnvironmentReadiness>;
+  if (!response.ok) {
+    throw new Error(`Health-Check fehlgeschlagen (${response.status})`);
+  }
+  return {
+    ok: Boolean(data.ok),
+    runtime: data.runtime || runtime,
+    sessionStore: data.sessionStore || 'signed-memory',
+    geminiConfigured: Boolean(data.geminiConfigured),
+    redisConfigured: Boolean(data.redisConfigured),
+    serverGithubTokenConfigured: Boolean(data.serverGithubTokenConfigured),
+    authStoreMode: data.authStoreMode,
+  };
+}
+
+export async function fetchEcosystemStats(
+  config: DualBackendConfig,
+  network: ChainNetworkId = 'mainnet'
+): Promise<{ stats: EcosystemPublicStats; runtime: RuntimeTarget }> {
+  const { response, runtime } = await fetchWithDualFailover(
+    `/api/ecosystem/stats?network=${encodeURIComponent(network)}`,
+    {
+      method: 'GET',
+      headers: buildAuthHeaders(config, false),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    stats?: EcosystemPublicStats;
+    error?: string;
+  };
+  if (!response.ok || !data.stats) {
+    throw new Error(data.error || `Ökosystem-Statistik konnte nicht geladen werden (${response.status}).`);
+  }
+  return { stats: data.stats, runtime };
+}
+
+export async function registerAccount(
+  username: string,
+  password: string,
+  config: DualBackendConfig,
+  options?: { createSystemWallet?: boolean; pqcStrategy?: PqcStrategyId }
+): Promise<{
+  user: AuthUser;
+  authToken: string;
+  walletAddress?: string;
+  recoveryPhrase?: string;
+  runtime: RuntimeTarget;
+}> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/auth/register',
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(config, true),
+      body: JSON.stringify({
+        username,
+        password,
+        createSystemWallet: Boolean(options?.createSystemWallet),
+        pqcStrategy: options?.pqcStrategy,
+      }),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    user?: AuthUser;
+    authToken?: string;
+    walletAddress?: string;
+    recoveryPhrase?: string;
+    error?: string;
+  };
+  if (!response.ok || !data.user || !data.authToken) {
+    throw new Error(data.error || 'Registrierung fehlgeschlagen.');
+  }
+  return {
+    user: data.user,
+    authToken: data.authToken,
+    walletAddress: data.walletAddress,
+    recoveryPhrase: data.recoveryPhrase,
+    runtime,
+  };
+}
+
+export async function registerWithWallet(
+  params: {
+    walletAddress?: string;
+    phrase?: string;
+    generateSystemWallet?: boolean;
+    pqcStrategy?: PqcStrategyId;
+  },
+  config: DualBackendConfig
+): Promise<{
+  user: AuthUser;
+  authToken: string;
+  walletAddress: string;
+  recoveryPhrase: string;
+  runtime: RuntimeTarget;
+}> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/auth/wallet/register',
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(config, true),
+      body: JSON.stringify(params),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    user?: AuthUser;
+    authToken?: string;
+    walletAddress?: string;
+    recoveryPhrase?: string;
+    error?: string;
+  };
+  if (!response.ok || !data.user || !data.authToken || !data.walletAddress || !data.recoveryPhrase) {
+    throw new Error(data.error || 'Wallet-Registrierung fehlgeschlagen.');
+  }
+  return {
+    user: data.user,
+    authToken: data.authToken,
+    walletAddress: data.walletAddress,
+    recoveryPhrase: data.recoveryPhrase,
+    runtime,
+  };
+}
+
+export async function loginWithWallet(
+  walletAddress: string,
+  phrase: string,
+  config: DualBackendConfig
+): Promise<{ user: AuthUser; authToken: string; runtime: RuntimeTarget }> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/auth/wallet/login',
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(config, true),
+      body: JSON.stringify({ walletAddress, phrase }),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    user?: AuthUser;
+    authToken?: string;
+    error?: string;
+  };
+  if (!response.ok || !data.user || !data.authToken) {
+    throw new Error(data.error || 'Wallet-Anmeldung fehlgeschlagen.');
+  }
+  return { user: data.user, authToken: data.authToken, runtime };
+}
+
+export async function linkAccountCredentials(
+  params: {
+    mode: 'credentials' | 'wallet';
+    username?: string;
+    password?: string;
+    walletAddress?: string;
+    phrase?: string;
+    generateSystemWallet?: boolean;
+    pqcStrategy?: PqcStrategyId;
+  },
+  config: DualBackendConfig
+): Promise<{
+  user: AuthUser;
+  authToken: string;
+  vault: AccountVaultInfo;
+  runtime: RuntimeTarget;
+}> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/auth/link',
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(config, true),
+      body: JSON.stringify(params),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    user?: AuthUser;
+    authToken?: string;
+    vault?: AccountVaultInfo;
+    error?: string;
+  };
+  if (!response.ok || !data.user || !data.authToken || !data.vault) {
+    throw new Error(data.error || 'Identitäts-Verknüpfung fehlgeschlagen.');
+  }
+  return { user: data.user, authToken: data.authToken, vault: data.vault, runtime };
+}
+
+export async function fetchUserVault(
+  config: DualBackendConfig
+): Promise<{ vault: AccountVaultInfo; runtime: RuntimeTarget }> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/user/vault',
+    {
+      method: 'GET',
+      headers: buildAuthHeaders(config, false),
+    },
+    config
+  );
+  const data = (await response.json()) as { vault?: AccountVaultInfo; error?: string };
+  if (!response.ok || !data.vault) {
+    throw new Error(data.error || 'Account-Tresor konnte nicht geladen werden.');
+  }
+  return { vault: data.vault, runtime };
+}
+
+export async function fetchBlockchainLedger(
+  config: DualBackendConfig,
+  network: ChainNetworkId = 'mainnet'
+): Promise<ChainLedgerStatus & { runtime: RuntimeTarget }> {
+  const { response, runtime } = await fetchWithDualFailover(
+    `/api/chain?network=${encodeURIComponent(network)}`,
+    {
+      method: 'GET',
+      headers: buildAuthHeaders(config, false),
+    },
+    config
+  );
+  const data = (await response.json()) as ChainLedgerStatus & { error?: string };
+  if (!response.ok || !Array.isArray(data.blocks)) {
+    throw new Error(data.error || 'CodeTrace-Blockchain konnte nicht geladen werden.');
+  }
+  return { ...data, runtime };
+}
+
+export async function updatePqcStrategyRemote(
+  pqcStrategy: PqcStrategyId,
+  config: DualBackendConfig,
+  network: ChainNetworkId = 'mainnet'
+): Promise<{ user: AuthUser; chain: ChainLedgerStatus; runtime: RuntimeTarget }> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/chain/strategy',
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(config, true),
+      body: JSON.stringify({ pqcStrategy, network }),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    user?: AuthUser;
+    chain?: ChainLedgerStatus;
+    error?: string;
+  };
+  if (!response.ok || !data.user || !data.chain) {
+    throw new Error(data.error || 'PQC-Strategie konnte nicht aktualisiert werden.');
+  }
+  return { user: data.user, chain: data.chain, runtime };
+}
+
+export async function anchorBlockchainBlock(
+  params: {
+    network?: ChainNetworkId;
+    actionType?: ChainActionType;
+    summary?: string;
+    payload?: unknown;
+    pqcStrategy?: PqcStrategyId;
+  },
+  config: DualBackendConfig
+): Promise<{ block: ChainBlock; chain: ChainLedgerStatus; runtime: RuntimeTarget }> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/chain/anchor',
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(config, true),
+      body: JSON.stringify(params),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    block?: ChainBlock;
+    chain?: ChainLedgerStatus;
+    error?: string;
+  };
+  if (!response.ok || !data.block || !data.chain) {
+    throw new Error(data.error || 'Block konnte nicht verankert werden.');
+  }
+  return { block: data.block, chain: data.chain, runtime };
+}
+
+export async function triggerTestnetFaucet(
+  config: DualBackendConfig
+): Promise<{ block: ChainBlock; chain: ChainLedgerStatus; runtime: RuntimeTarget }> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/chain/testnet/faucet',
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(config, false),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    block?: ChainBlock;
+    chain?: ChainLedgerStatus;
+    error?: string;
+  };
+  if (!response.ok || !data.block || !data.chain) {
+    throw new Error(data.error || 'Testnet Faucet konnte nicht ausgeführt werden.');
+  }
+  return { block: data.block, chain: data.chain, runtime };
+}
+
+export async function runAAgentGeneralChatRemote(
+  params: {
+    message: string;
+    focusMode: string;
+    history: Array<{ role: 'user' | 'aagent'; text: string }>;
+    workspaceSummary?: string;
+  },
+  config: DualBackendConfig
+): Promise<{
+  answer: string;
+  usedGemini: boolean;
+  entityType: string;
+  actorDomain: string;
+  blockHeight: number;
+  runtime: RuntimeTarget;
+}> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/aagent/chat',
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(config, true),
+      body: JSON.stringify(params),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    answer?: string;
+    usedGemini?: boolean;
+    entityType?: string;
+    actorDomain?: string;
+    blockHeight?: number;
+    error?: string;
+  };
+  if (!response.ok || !data.answer) {
+    throw new Error(data.error || 'aAgent Chat-Antwort konnte nicht geladen werden.');
+  }
+  return {
+    answer: data.answer,
+    usedGemini: Boolean(data.usedGemini),
+    entityType: data.entityType || 'system-agent',
+    actorDomain: data.actorDomain || 'aagent.system.ai.agent',
+    blockHeight: data.blockHeight ?? 6,
+    runtime,
+  };
+}
+
+export async function fetchDocsLedger(
+  config: DualBackendConfig
+): Promise<{ docs: DocsLedgerState; runtime: RuntimeTarget }> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/docs/ledger',
+    {
+      method: 'GET',
+      headers: buildAuthHeaders(config, false),
+    },
+    config
+  );
+  const data = (await response.json()) as { docs?: DocsLedgerState; error?: string };
+  if (!response.ok || !data.docs) {
+    throw new Error(data.error || 'Dokumentations-Ledger konnte nicht geladen werden.');
+  }
+  return { docs: data.docs, runtime };
+}
+
+export async function expandDocsLedgerRemote(
+  focusTopic: string | undefined,
+  config: DualBackendConfig
+): Promise<{ docs: DocsLedgerState; usedGemini: boolean; runtime: RuntimeTarget }> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/docs/expand',
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(config, true),
+      body: JSON.stringify({ focusTopic: focusTopic?.trim() || undefined }),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    docs?: DocsLedgerState;
+    usedGemini?: boolean;
+    error?: string;
+  };
+  if (!response.ok || !data.docs) {
+    throw new Error(data.error || 'Dokumentation konnte nicht erweitert werden.');
+  }
+  return { docs: data.docs, usedGemini: Boolean(data.usedGemini), runtime };
+}
+
+export async function fetchGovernanceCatalog(
+  config: DualBackendConfig
+): Promise<{ catalog: GovernanceCatalogState; runtime: RuntimeTarget }> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/community/governance',
+    {
+      method: 'GET',
+      headers: buildAuthHeaders(config, false),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    catalog?: GovernanceCatalogState;
+    error?: string;
+  };
+  if (!response.ok || !data.catalog) {
+    throw new Error(data.error || 'Governance-Katalog konnte nicht geladen werden.');
+  }
+  return { catalog: data.catalog, runtime };
+}
+
+export async function createButtonSiteOrProposalRemote(
+  params: {
+    buttonLabel: string;
+    insightTitle: string;
+    insightBody: string;
+    createdFromChatMessage?: string;
+  },
+  config: DualBackendConfig
+): Promise<{
+  item: DynamicButtonSiteItem;
+  catalog: GovernanceCatalogState;
+  runtime: RuntimeTarget;
+}> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/community/proposals',
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(config, true),
+      body: JSON.stringify(params),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    item?: DynamicButtonSiteItem;
+    catalog?: GovernanceCatalogState;
+    error?: string;
+  };
+  if (!response.ok || !data.item || !data.catalog) {
+    throw new Error(data.error || 'Button-Site / Vorschlag konnte nicht gespeichert werden.');
+  }
+  return { item: data.item, catalog: data.catalog, runtime };
+}
+
+export async function updateAdminButtonSiteRemote(
+  itemId: string,
+  params: {
+    buttonLabel: string;
+    insightTitle: string;
+    insightBody: string;
+    editNote?: string;
+  },
+  config: DualBackendConfig
+): Promise<{
+  item: DynamicButtonSiteItem;
+  catalog: GovernanceCatalogState;
+  runtime: RuntimeTarget;
+}> {
+  const { response, runtime } = await fetchWithDualFailover(
+    `/api/community/proposals/${encodeURIComponent(itemId)}`,
+    {
+      method: 'PATCH',
+      headers: buildAuthHeaders(config, true),
+      body: JSON.stringify(params),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    item?: DynamicButtonSiteItem;
+    catalog?: GovernanceCatalogState;
+    error?: string;
+  };
+  if (!response.ok || !data.item || !data.catalog) {
+    throw new Error(data.error || 'Button-Site konnte nicht bearbeitet werden.');
+  }
+  return { item: data.item, catalog: data.catalog, runtime };
+}
+
+export async function voteOnProposalRemote(
+  itemId: string,
+  direction: 'up' | 'down',
+  config: DualBackendConfig
+): Promise<{
+  item: DynamicButtonSiteItem;
+  justApproved: boolean;
+  catalog: GovernanceCatalogState;
+  runtime: RuntimeTarget;
+}> {
+  const { response, runtime } = await fetchWithDualFailover(
+    `/api/community/proposals/${encodeURIComponent(itemId)}/vote`,
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(config, true),
+      body: JSON.stringify({ direction }),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    item?: DynamicButtonSiteItem;
+    justApproved?: boolean;
+    catalog?: GovernanceCatalogState;
+    error?: string;
+  };
+  if (!response.ok || !data.item || !data.catalog) {
+    throw new Error(data.error || 'Abstimmung fehlgeschlagen.');
+  }
+  return {
+    item: data.item,
+    justApproved: Boolean(data.justApproved),
+    catalog: data.catalog,
+    runtime,
+  };
+}
+
+export async function decideProposalAsAdminRemote(
+  itemId: string,
+  decision: 'approved' | 'rejected',
+  config: DualBackendConfig
+): Promise<{
+  item: DynamicButtonSiteItem;
+  catalog: GovernanceCatalogState;
+  runtime: RuntimeTarget;
+}> {
+  const { response, runtime } = await fetchWithDualFailover(
+    `/api/community/proposals/${encodeURIComponent(itemId)}/decide`,
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(config, true),
+      body: JSON.stringify({ decision }),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    item?: DynamicButtonSiteItem;
+    catalog?: GovernanceCatalogState;
+    error?: string;
+  };
+  if (!response.ok || !data.item || !data.catalog) {
+    throw new Error(data.error || 'Admin-Entscheidung fehlgeschlagen.');
+  }
+  return { item: data.item, catalog: data.catalog, runtime };
+}
+
+export async function fetchSystemEvolutionState(
+  config: DualBackendConfig
+): Promise<{ evolution: SystemEvolutionState; runtime: RuntimeTarget }> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/system/evolution',
+    {
+      method: 'GET',
+      headers: buildAuthHeaders(config, false),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    evolution?: SystemEvolutionState;
+    error?: string;
+  };
+  if (!response.ok || !data.evolution) {
+    throw new Error(data.error || 'System-Evolutions-Ledger konnte nicht geladen werden.');
+  }
+  return { evolution: data.evolution, runtime };
+}
+
+export async function triggerSystemEvolutionCycleRemote(
+  focusOverride: 'all' | SystemEvolutionPillar | undefined,
+  config: DualBackendConfig
+): Promise<{
+  evolution: SystemEvolutionState;
+  createdCycle: SystemEvolutionCycle | null;
+  runtime: RuntimeTarget;
+}> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/system/evolution/tick',
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(config, true),
+      body: JSON.stringify({ focusOverride }),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    evolution?: SystemEvolutionState;
+    createdCycle?: SystemEvolutionCycle | null;
+    error?: string;
+  };
+  if (!response.ok || !data.evolution) {
+    throw new Error(data.error || 'Selbst-Upgrade-Zyklus konnte nicht gestartet werden.');
+  }
+  return {
+    evolution: data.evolution,
+    createdCycle: data.createdCycle ?? null,
+    runtime,
+  };
+}
+
+export async function updateSystemEvolutionSettingsRemote(
+  params: {
+    autoEnabled?: boolean;
+    focusPreference?: 'all' | SystemEvolutionPillar;
+  },
+  config: DualBackendConfig
+): Promise<{ evolution: SystemEvolutionState; runtime: RuntimeTarget }> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/system/evolution/settings',
+    {
+      method: 'PATCH',
+      headers: buildAuthHeaders(config, true),
+      body: JSON.stringify(params),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    evolution?: SystemEvolutionState;
+    error?: string;
+  };
+  if (!response.ok || !data.evolution) {
+    throw new Error(data.error || 'Evolutions-Einstellungen konnten nicht aktualisiert werden.');
+  }
+  return { evolution: data.evolution, runtime };
+}
+
+export async function loginAccount(
+  username: string,
+  password: string,
+  config: DualBackendConfig
+): Promise<{ user: AuthUser; authToken: string; runtime: RuntimeTarget }> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/auth/login',
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(config, true),
+      body: JSON.stringify({ username, password }),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    user?: AuthUser;
+    authToken?: string;
+    error?: string;
+  };
+  if (!response.ok || !data.user || !data.authToken) {
+    throw new Error(data.error || 'Anmeldung fehlgeschlagen.');
+  }
+  return { user: data.user, authToken: data.authToken, runtime };
+}
+
+export async function logoutAccount(config: DualBackendConfig): Promise<void> {
+  if (!config.authToken) return;
+  try {
+    await fetchWithDualFailover(
+      '/api/auth/logout',
+      {
+        method: 'POST',
+        headers: buildAuthHeaders(config, false),
+      },
+      config
+    );
+  } catch {
+    // Best-effort revocation even if offline
+  }
+}
+
+export async function fetchAuthMe(
+  config: DualBackendConfig
+): Promise<{ user: AuthUser; runtime: RuntimeTarget; authStoreMode?: string }> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/auth/me',
+    {
+      method: 'GET',
+      headers: buildAuthHeaders(config, false),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    user?: AuthUser;
+    authStoreMode?: string;
+    error?: string;
+  };
+  if (!response.ok || !data.user) {
+    throw new Error(data.error || 'Sitzung nicht autorisiert.');
+  }
+  return { user: data.user, runtime, authStoreMode: data.authStoreMode };
+}
+
+export async function fetchUserWorkspace(
+  config: DualBackendConfig
+): Promise<{ workspace: UserWorkspaceData; runtime: RuntimeTarget }> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/user/workspace',
+    {
+      method: 'GET',
+      headers: buildAuthHeaders(config, false),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    workspace?: UserWorkspaceData;
+    error?: string;
+  };
+  if (!response.ok || !data.workspace) {
+    throw new Error(data.error || 'Privater Arbeitsbereich konnte nicht geladen werden.');
+  }
+  return { workspace: data.workspace, runtime };
+}
+
+export async function saveUserWorkspaceRemote(
+  workspace: Omit<UserWorkspaceData, 'updatedAt'>,
+  config: DualBackendConfig
+): Promise<{ workspace: UserWorkspaceData; runtime: RuntimeTarget }> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/user/workspace',
+    {
+      method: 'PUT',
+      headers: buildAuthHeaders(config, true),
+      body: JSON.stringify(workspace),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    workspace?: UserWorkspaceData;
+    error?: string;
+  };
+  if (!response.ok || !data.workspace) {
+    throw new Error(data.error || 'Privater Arbeitsbereich konnte nicht gespeichert werden.');
+  }
+  return { workspace: data.workspace, runtime };
+}
+
+export async function fetchStoreAgents(
+  config: DualBackendConfig
+): Promise<{ items: StoreAgentApp[]; runtime: RuntimeTarget }> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/store/agents',
+    {
+      method: 'GET',
+      headers: buildAuthHeaders(config, false),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    items?: StoreAgentApp[];
+    error?: string;
+  };
+  if (!response.ok) {
+    throw new Error(data.error || 'Agent Store konnte nicht geladen werden.');
+  }
+  return { items: Array.isArray(data.items) ? data.items : [], runtime };
+}
+
+export async function deployStoreAgent(
+  agent: CustomAgentProfile,
+  config: DualBackendConfig
+): Promise<{ item: StoreAgentApp; runtime: RuntimeTarget }> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/store/agents',
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(config, true),
+      body: JSON.stringify({ agent }),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    item?: StoreAgentApp;
+    error?: string;
+  };
+  if (!response.ok || !data.item) {
+    throw new Error(data.error || 'Deployment in den Agent Store fehlgeschlagen.');
+  }
+  return { item: data.item, runtime };
+}
+
+export async function deleteStoreAgent(
+  storeAgentId: string,
+  config: DualBackendConfig
+): Promise<{ runtime: RuntimeTarget }> {
+  const { response, runtime } = await fetchWithDualFailover(
+    `/api/store/agents/${encodeURIComponent(storeAgentId)}`,
+    {
+      method: 'DELETE',
+      headers: buildAuthHeaders(config, false),
+    },
+    config
+  );
+  const data = (await response.json().catch(() => ({}))) as { error?: string };
+  if (!response.ok) {
+    throw new Error(data.error || 'Entfernen aus dem Store fehlgeschlagen.');
+  }
+  return { runtime };
+}
+
+export async function issueOAuthClientToken(
+  params: { clientId: string; scope: string },
+  config: DualBackendConfig
+): Promise<{
+  access_token: string;
+  expires_in: number;
+  scope: string;
+  runtime: RuntimeTarget;
+}> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/oauth/token',
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(config, true),
+      body: JSON.stringify(params),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    access_token?: string;
+    expires_in?: number;
+    scope?: string;
+    error?: string;
+  };
+  if (!response.ok || !data.access_token) {
+    throw new Error(data.error || 'OAuth-Token konnte nicht ausgestellt werden.');
+  }
+  return {
+    access_token: data.access_token,
+    expires_in: data.expires_in || 3600,
+    scope: data.scope || params.scope,
+    runtime,
+  };
+}
+
+export async function searchScanTargets(params: {
+  type: 'repository' | 'account' | 'tag';
+  q: string;
+  config: DualBackendConfig;
+}): Promise<{ hits: TargetSearchHit[]; runtime: RuntimeTarget }> {
+  const { response, runtime } = await fetchWithDualFailover(
+    `/api/targets/search?type=${encodeURIComponent(params.type)}&q=${encodeURIComponent(params.q)}`,
+    {
+      method: 'GET',
+      headers: buildAuthHeaders(params.config, false),
+    },
+    params.config
+  );
+  const data = (await response.json()) as {
+    hits?: TargetSearchHit[];
+    error?: string;
+  };
+  if (!response.ok) {
+    throw new Error(data.error || 'Ziel-Suche fehlgeschlagen.');
+  }
+  return {
+    hits: Array.isArray(data.hits) ? data.hits : [],
+    runtime,
+  };
+}
+
+/**
+ * Pure local browser scan (no server or internet required) comparing the snippet
+ * or folder files against an optional local reference snippet and saved local history entries.
+ */
+export function runOfflineLocalScan(params: {
+  code: string;
+  targetType?: ScanTargetType;
+  targetQuery?: string;
+  folderFiles?: FolderFileItem[];
+  compareReferenceCode?: string;
+  history: HistoryEntry[];
+  reason?: string;
+}): ScanResponse {
+  const started = Date.now();
+  const matches: ScanMatch[] = [];
+  const folderFiles = params.folderFiles ?? [];
+  const effectiveCode =
+    params.code.trim().length >= 15
+      ? params.code
+      : folderFiles.map((f) => `// === ${f.path} ===\n${f.content}`).join('\n\n').slice(0, 12_000);
+
+  if (folderFiles.length >= 2) {
+    for (let i = 0; i < Math.min(folderFiles.length, 8); i++) {
+      for (let j = i + 1; j < Math.min(folderFiles.length, 8); j++) {
+        const fileA = folderFiles[i];
+        const fileB = folderFiles[j];
+        if (fileA.content.length < 30 || fileB.content.length < 30) continue;
+        const aligned = extractBestMatchingWindow(fileA.content.slice(0, 4500), fileB.content.slice(0, 6000));
+        if (aligned.similarity.overallScore >= 40) {
+          matches.push({
+            id: crypto.randomUUID(),
+            source: 'web',
+            title: `Ordner-Duplikat (Offline): ${fileA.path} ↔ ${fileB.path}`,
+            url: `local://folder/${encodeURIComponent(fileB.path)}`,
+            repository: 'Lokaler Ordner (Offline)',
+            filePath: fileB.path,
+            matchedSnippet: aligned.windowCode.slice(0, 3500),
+            hasFullSource: true,
+            similarity: aligned.similarity,
+            explanation: `Offline-Ordnervergleich zwischen "${fileA.path}" und "${fileB.path}" (${aligned.similarity.overallScore}% Ähnlichkeit).`,
+            diffLines: buildLineDiff(fileA.content.slice(0, 4500), aligned.windowCode, aligned.startLine),
+          });
+        }
+      }
+    }
+  }
+
+  if (params.compareReferenceCode && params.compareReferenceCode.trim().length >= 10 && effectiveCode) {
+    const aligned = extractBestMatchingWindow(effectiveCode, params.compareReferenceCode);
+    matches.push({
+      id: crypto.randomUUID(),
+      source: 'web',
+      title: 'Lokale Vergleichsdatei / Zweit-Snippet',
+      url: 'local://reference-snippet',
+      repository: 'Lokal (Offline)',
+      matchedSnippet: aligned.windowCode.slice(0, 3500),
+      hasFullSource: true,
+      similarity: aligned.similarity,
+      explanation: `Offline-Abgleich direkt im Browser (${aligned.similarity.exactLineRatio}% identische Zeilen, ${aligned.similarity.kgramOverlap}% 4-Gram-Struktur).`,
+      diffLines: buildLineDiff(effectiveCode, aligned.windowCode, aligned.startLine),
+    });
+  }
+
+  for (const entry of params.history.slice(0, 12)) {
+    if (!entry.fullCode || !effectiveCode || entry.fullCode.trim() === effectiveCode.trim()) continue;
+    const aligned = extractBestMatchingWindow(effectiveCode, entry.fullCode);
+    if (aligned.similarity.overallScore >= 20) {
+      matches.push({
+        id: crypto.randomUUID(),
+        source: 'web',
+        title: `Verlauf: ${entry.codePreview}`,
+        url: `local://history/${entry.id}`,
+        repository: 'Lokaler Verlauf',
+        language: entry.result.detectedLanguage,
+        matchedSnippet: aligned.windowCode.slice(0, 3500),
+        hasFullSource: true,
+        similarity: aligned.similarity,
+        explanation: `Offline-Treffer aus deinem lokalen Prüfverlauf (${aligned.similarity.overallScore}% Gesamt-Score).`,
+        diffLines: buildLineDiff(effectiveCode, aligned.windowCode, aligned.startLine),
+      });
+    }
+  }
+
+  matches.sort((a, b) => b.similarity.overallScore - a.similarity.overallScore);
+  const maxScore =
+    matches.length > 0 ? Math.max(...matches.map((m) => m.similarity.overallScore)) : 0;
+
+  const steps: AgentStepEvent[] = [
+    {
+      id: crypto.randomUUID(),
+      step: 1,
+      kind: 'thought',
+      title: 'Offline-Vergleichsmodus aktiv',
+      detail:
+        params.reason ||
+        'Prüfe lokal im Browser gegen Referenz-Code und gespeicherten Verlauf.',
+      timestamp: new Date().toISOString(),
+    },
+    {
+      id: crypto.randomUUID(),
+      step: 2,
+      kind: 'final',
+      title: `Lokale Prüfung abgeschlossen (${matches.length} Treffer)`,
+      detail: `Höchste gemessene Ähnlichkeit: ${maxScore}%`,
+      timestamp: new Date().toISOString(),
+    },
+  ];
+
+  return {
+    scanId: crypto.randomUUID(),
+    detectedLanguage: 'lokal',
+    extractedQueries: ['Offline 4-Gram + LCS Diff'],
+    sourcesStatus: {
+      googleSearch: 'skipped',
+      githubCodeApi: 'token-missing',
+      githubPublicApi: 'skipped',
+      note:
+        params.reason ||
+        'Offline-Modus: Es wurden lokale Vergleichsdaten und der Browser-Verlauf geprüft. Für Web- & GitHub-Suchen verbinde ein Serverfull- oder Serverless-Backend.',
+    },
+    overallMaxSimilarity: maxScore,
+    summary:
+      matches.length > 0
+        ? `Im Offline-Modus wurden ${matches.length} lokale Übereinstimmung(en) mit bis zu ${maxScore}% Ähnlichkeit ermittelt.`
+        : 'Im Offline-Modus wurden keine Übereinstimmungen im lokalen Verlauf gefunden. Füge optional rechts/oben eine lokale Vergleichsdatei ein oder wechsle auf Online-Failover.',
+    matches,
+    agentSteps: steps,
+    scannedAt: new Date().toISOString(),
+    durationMs: Date.now() - started,
+  };
+}
+
+export async function runDualAgentScan(params: {
+  code: string;
+  language: LanguageOption;
+  sourceMode: ScanSourceMode;
+  targetType?: ScanTargetType;
+  targetQuery?: string;
+  folderFiles?: FolderFileItem[];
+  agentProfile?: CustomAgentProfile;
+  config: DualBackendConfig;
+  history: HistoryEntry[];
+  offlineCompareCode?: string;
+  onStep: (step: AgentStepEvent) => void;
+  onMatch: (match: ScanMatch) => void;
+  onRuntimeUpdate: (info: {
+    runtime: RuntimeTarget;
+    sessionId?: string;
+    sessionToken?: string;
+  }) => void;
+}): Promise<ScanResponse> {
+  const { code, language, sourceMode, targetType = 'code', targetQuery, folderFiles, agentProfile, config } = params;
+
+  const isOffline =
+    config.preference === 'offline' ||
+    (typeof navigator !== 'undefined' && !navigator.onLine);
+
+  if (isOffline) {
+    params.onRuntimeUpdate({ runtime: 'offline' });
+    const offlineRes = runOfflineLocalScan({
+      code,
+      targetType,
+      targetQuery,
+      folderFiles,
+      compareReferenceCode: params.offlineCompareCode,
+      history: params.history,
+      reason: agentProfile
+        ? `Offline-Modus (${agentProfile.name}): Prüfe lokal gegen Ordner-Dateien, Referenz-Code und Verlauf.`
+        : undefined,
+    });
+    offlineRes.agentSteps?.forEach(params.onStep);
+    offlineRes.matches.forEach(params.onMatch);
+    return offlineRes;
+  }
+
+  const candidates = resolveCandidateBases(config);
+  let lastError: Error | null = null;
+
+  // 1. Try SSE streaming /api/scan-agent across Serverfull <-> Serverless candidates
+  for (const candidate of candidates) {
+    try {
+      const response = await fetch(`${candidate.baseUrl}/api/scan-agent`, {
+        method: 'POST',
+        headers: buildAuthHeaders(config, true),
+        body: JSON.stringify({
+          code,
+          language,
+          sourceMode,
+          targetType,
+          targetQuery,
+          folderFiles,
+          agentProfile,
+        }),
+      });
+
+      if (response.status >= 500 || (candidates.length > 1 && response.status === 404)) {
+        lastError = new Error(
+          `${candidate.label} nicht verfügbar (${response.status}), wechsle auf Fallback...`
+        );
+        continue;
+      }
+
+      if (!response.ok) {
+        const errData = (await response.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errData.error || `Anfrage fehlgeschlagen (${response.status}).`);
+      }
+
+      const runtimeHeader = response.headers.get('x-runtime-mode');
+      const runtime: 'serverfull' | 'serverless' =
+        runtimeHeader === 'serverless' || candidate.label === 'serverless'
+          ? 'serverless'
+          : 'serverfull';
+
+      params.onRuntimeUpdate({
+        runtime,
+        sessionId: response.headers.get('x-session-id') || undefined,
+        sessionToken: response.headers.get('x-session-token') || undefined,
+      });
+
+      if (!response.body) {
+        throw new Error('Streaming-Body nicht verfügbar.');
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let finalResult: ScanResponse | null = null;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const parts = buffer.split('\n\n');
+        buffer = parts.pop() || '';
+
+        for (const block of parts) {
+          const line = block.split('\n').find((l) => l.startsWith('data: '));
+          if (!line) continue;
+          const parsed = JSON.parse(line.slice(6)) as AgentSseEvent;
+          if (parsed.type === 'step') {
+            params.onStep(parsed.data);
+          } else if (parsed.type === 'match') {
+            params.onMatch(parsed.data);
+          } else if (parsed.type === 'error') {
+            throw new Error(parsed.data.error);
+          } else if (parsed.type === 'complete') {
+            finalResult = parsed.data;
+          }
+        }
+      }
+
+      if (finalResult) {
+        return finalResult;
+      }
+      lastError = new Error('Stream ohne Abschlussbericht beendet.');
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+
+  // 2. Buffered JSON Fallback (/api/scan) if SSE stream was interrupted or blocked
+  try {
+    const { response, runtime, sessionId, sessionToken } = await fetchWithDualFailover(
+      '/api/scan',
+      {
+        method: 'POST',
+        headers: buildAuthHeaders(config, true),
+        body: JSON.stringify({ code, language, sourceMode, targetType, targetQuery, folderFiles }),
+      },
+      config
+    );
+
+    const data = (await response.json()) as ScanResponse & { error?: string };
+    if (!response.ok) {
+      throw new Error(data.error || `Fallback-Scan fehlgeschlagen (${response.status}).`);
+    }
+
+    params.onRuntimeUpdate({ runtime, sessionId, sessionToken });
+    return data;
+  } catch (fallbackErr) {
+    // 3. Final Offline Fallback if all remote backends are down
+    if (params.offlineCompareCode || params.history.length > 0 || (folderFiles && folderFiles.length > 0)) {
+      params.onRuntimeUpdate({ runtime: 'offline' });
+      return runOfflineLocalScan({
+        code,
+        targetType,
+        targetQuery,
+        folderFiles,
+        compareReferenceCode: params.offlineCompareCode,
+        history: params.history,
+        reason: `Online-Backends nicht erreichbar (${
+          (fallbackErr instanceof Error ? fallbackErr.message : lastError?.message) || 'Netzwerkfehler'
+        }) — automatischer Offline-Abgleich ausgeführt.`,
+      });
+    }
+    throw fallbackErr instanceof Error ? fallbackErr : lastError || new Error('Scan fehlgeschlagen.');
+  }
+}
+
+export async function runDualAgentChat(params: {
+  code: string;
+  scanSummary: string;
+  matches: ScanMatch[];
+  question: string;
+  history: AgentChatMessage[];
+  config: DualBackendConfig;
+  onRuntimeUpdate: (info: {
+    runtime: RuntimeTarget;
+    sessionId?: string;
+    sessionToken?: string;
+  }) => void;
+}): Promise<{ answer: string; extraMatches: ScanMatch[] }> {
+  const { response, runtime, sessionId, sessionToken } = await fetchWithDualFailover(
+    '/api/agent/chat',
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(params.config, true),
+      body: JSON.stringify({
+        code: params.code,
+        scanSummary: params.scanSummary,
+        matches: params.matches.slice(0, 6).map((m) => ({
+          title: m.title,
+          url: m.url,
+          overallScore: m.similarity.overallScore,
+          verdict: m.similarity.verdict,
+        })),
+        question: params.question,
+        history: params.history.map((m) => ({ role: m.role, text: m.text })),
+      }),
+    },
+    params.config
+  );
+
+  const data = (await response.json()) as {
+    answer?: string;
+    extraMatches?: ScanMatch[];
+    error?: string;
+  };
+
+  if (!response.ok) {
+    throw new Error(data.error || 'Agent-Rückfrage fehlgeschlagen.');
+  }
+
+  params.onRuntimeUpdate({ runtime, sessionId, sessionToken });
+  return {
+    answer: data.answer || 'Keine Antwort erhalten.',
+    extraMatches: Array.isArray(data.extraMatches) ? data.extraMatches : [],
+  };
+}

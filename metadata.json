@@ -1,0 +1,6 @@
+{
+  "name": "CodeTrace",
+  "description": "Code-Plagiat-Scanner für Web und GitHub mit Google Search Grounding und GitHub-API-Abgleich.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

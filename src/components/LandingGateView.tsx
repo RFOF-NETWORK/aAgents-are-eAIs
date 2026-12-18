@@ -1,0 +1,669 @@
+import { useEffect, useState } from 'react';
+import {
+  CheckCircle2,
+  Cloud,
+  KeyRound,
+  Link2,
+  Lock,
+  LogIn,
+  Server,
+  ShieldCheck,
+  UserPlus,
+  Wallet,
+} from 'lucide-react';
+import heroVaultImg from '../assets/images/hero_codetrace_vault_1797584533765.jpg';
+import type { BackendPreference, RuntimeTarget } from '../lib/dualClient';
+import type { ChainNetworkId, EcosystemPublicStats } from '../types/scanner';
+import { LandingEcosystemCharts } from './LandingEcosystemCharts';
+
+interface LandingGateViewProps {
+  centerFocus: 'login' | 'connect';
+  onChangeFocus: (focus: 'login' | 'connect') => void;
+  authLoading: boolean;
+  authError: string | null;
+  activeRuntime: RuntimeTarget;
+  backendPreference: BackendPreference;
+  onChangeBackendPreference: (pref: BackendPreference) => void;
+  onLogin: (username: string, password: string) => Promise<void>;
+  onRegister: (username: string, password: string, createSystemWallet?: boolean) => Promise<void>;
+  onWalletLogin: (walletAddress: string, phrase: string) => Promise<void>;
+  onWalletRegister: (params: {
+    walletAddress?: string;
+    phrase?: string;
+    generateSystemWallet?: boolean;
+  }) => Promise<void>;
+  onVerifyConnection: (targetMode: 'serverfull' | 'serverless') => Promise<string>;
+  liveChainHeight: number;
+  headerConnectMessage: string | null;
+  ecosystemStats: EcosystemPublicStats | null;
+  ecosystemLoading: boolean;
+  onRefreshEcosystemStats: () => void;
+  selectedNetwork: ChainNetworkId;
+  onSelectNetwork: (network: ChainNetworkId) => void;
+}
+
+export function LandingGateView({
+  centerFocus,
+  onChangeFocus,
+  authLoading,
+  authError,
+  activeRuntime,
+  backendPreference,
+  onChangeBackendPreference,
+  onLogin,
+  onRegister,
+  onWalletLogin,
+  onWalletRegister,
+  onVerifyConnection,
+  liveChainHeight,
+  headerConnectMessage,
+  ecosystemStats,
+  ecosystemLoading,
+  onRefreshEcosystemStats,
+  selectedNetwork,
+  onSelectNetwork,
+}: LandingGateViewProps) {
+  const [heroImgFailed, setHeroImgFailed] = useState(false);
+
+  const [authKind, setAuthKind] = useState<'credentials' | 'wallet'>('credentials');
+  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [createSystemWalletOnReg, setCreateSystemWalletOnReg] = useState(true);
+
+  const [walletAddressInput, setWalletAddressInput] = useState('');
+  const [walletPhraseInput, setWalletPhraseInput] = useState('');
+
+  const [isTestingConnect, setIsTestingConnect] = useState(false);
+  const [connectMessage, setConnectMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (headerConnectMessage) {
+      setConnectMessage(headerConnectMessage);
+    }
+  }, [headerConnectMessage]);
+
+  const scrollToAccessPanel = (mode: 'login' | 'connect') => {
+    onChangeFocus(mode);
+    const el = document.getElementById('landing-access-panel');
+    el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (authKind === 'credentials') {
+      if (authMode === 'login') {
+        await onLogin(username, password);
+      } else {
+        await onRegister(username, password, createSystemWalletOnReg);
+      }
+    } else if (authMode === 'login') {
+      await onWalletLogin(walletAddressInput, walletPhraseInput);
+    } else {
+      await onWalletRegister({
+        walletAddress: walletAddressInput.trim() || undefined,
+        phrase: walletPhraseInput.trim() || undefined,
+        generateSystemWallet: !walletPhraseInput.trim(),
+      });
+    }
+  };
+
+  const handleRunConnectCheck = async (target: 'serverfull' | 'serverless') => {
+    setIsTestingConnect(true);
+    setConnectMessage(null);
+    try {
+      const msg = await onVerifyConnection(target);
+      setConnectMessage(msg);
+    } catch (err) {
+      setConnectMessage(
+        err instanceof Error ? err.message : 'Cloud-Verbindung konnte nicht geprüft werden.'
+      );
+    } finally {
+      setIsTestingConnect(false);
+    }
+  };
+
+  return (
+    <div className="space-y-16 pb-8">
+      {/* SECTION 1: Hero Gate (Only Login & Connect actions exposed) */}
+      <section
+        id="landing-overview"
+        className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch pt-2"
+      >
+        <div className="lg:col-span-6 flex flex-col justify-between space-y-6">
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+              <span>CodeTrace Sicherheitsplattform</span>
+              <span aria-hidden="true">·</span>
+              <span className="tabular-nums">
+                {selectedNetwork === 'testnet' ? 'Testnet' : 'Mainnet'} #{ecosystemStats?.chain?.blockHeight ?? liveChainHeight}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="capitalize">Cloud: {activeRuntime}</span>
+            </div>
+
+            <h1 className="text-[clamp(2.15rem,3.8vw,3.35rem)] leading-[1.08] font-bold tracking-tight text-slate-900 text-balance">
+              Geschützter Zugang zu Scanner, aAgent, Store &amp; Dokumentation
+            </h1>
+
+            <p className="text-base text-slate-600 leading-relaxed max-w-xl">
+              Alle Arbeitsbereiche, Live-Button-Sites, Chat-Werkzeuge, Explorer-Ansichten und Konfigurationen sind vor unbefugtem Zugriff geschützt. Melde dich mit deinem Konto an oder verbinde eine System-Wallet, um die gesamte Plattform freizuschalten.
+            </p>
+          </div>
+
+          {/* Exclusively Login & Connect buttons */}
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() => scrollToAccessPanel('login')}
+                className="inline-flex items-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <LogIn className="w-4 h-4" aria-hidden="true" />
+                <span>Anmelden (Login)</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => scrollToAccessPanel('connect')}
+                className="inline-flex items-center gap-2 px-5 py-3 text-sm font-semibold text-slate-900 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Link2 className="w-4 h-4 text-blue-700" aria-hidden="true" />
+                <span>Verbinden (Connect &amp; Wallet)</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-4 border-t border-slate-200 text-xs">
+              <div>
+                <div className="font-semibold text-slate-900 tabular-nums">Dual-Auth</div>
+                <div className="text-slate-500 mt-0.5">Passwort ↔ Wallet-Phrase</div>
+              </div>
+              <div>
+                <div className="font-semibold text-slate-900 tabular-nums">Post-Quantum</div>
+                <div className="text-slate-500 mt-0.5">ML-DSA-87 · .ai.agent</div>
+              </div>
+              <div>
+                <div className="font-semibold text-slate-900 tabular-nums">Full ↔ Less Cloud</div>
+                <div className="text-slate-500 mt-0.5">Nahtloses Auto-Failover</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Hero Visual (16:9 framed architectural workstation with zero-broken-image fallback) */}
+        <div className="lg:col-span-6">
+          <div className="h-full min-h-[280px] rounded-xl border border-slate-200 bg-slate-900 overflow-hidden flex flex-col">
+            {!heroImgFailed ? (
+              <img
+                src={heroVaultImg}
+                alt="CodeTrace Architektur-Arbeitsplatz mit geschützter Code-Analyse"
+                referrerPolicy="no-referrer"
+                onError={() => setHeroImgFailed(true)}
+                className="w-full h-full lg:min-h-[340px] object-cover flex-1"
+              />
+            ) : (
+              <div className="flex-1 p-8 flex flex-col justify-between bg-gradient-to-br from-slate-900 via-slate-800 to-blue-950 text-white">
+                <ShieldCheck className="w-10 h-10 text-blue-400" aria-hidden="true" />
+                <div className="space-y-2">
+                  <p className="text-lg font-semibold">CodeTrace Vault &amp; aAgent Infrastruktur</p>
+                  <p className="text-xs text-slate-300 leading-relaxed">
+                    Geschützte Analyse-, Blockchain- und Store-Umgebung. Anmeldung oder Wallet-Verbindung erforderlich.
+                  </p>
+                </div>
+              </div>
+            )}
+            <div className="px-4 py-2.5 bg-white border-t border-slate-200 flex items-center justify-between gap-4 text-xs text-slate-600">
+              <span>Zugang erst nach Authentifizierung</span>
+              <span className="font-mono text-slate-500 tabular-nums">
+                Mainnet #{ecosystemStats?.chain?.networks?.mainnet?.blockHeight ?? liveChainHeight} · Testnet #{ecosystemStats?.chain?.networks?.testnet?.blockHeight ?? 6}
+              </span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* SECTION 1.5: Live aAgent Ökosystem-Statistik & Insights (Diagramme & Grafiken) */}
+      <LandingEcosystemCharts
+        stats={ecosystemStats}
+        loading={ecosystemLoading}
+        onRefresh={onRefreshEcosystemStats}
+        selectedNetwork={selectedNetwork}
+        onSelectNetwork={onSelectNetwork}
+      />
+
+      {/* SECTION 2: What unlocks after Login (Informational Architecture Overview — no workspace buttons) */}
+      <section id="landing-architecture" className="space-y-6">
+        <div className="border-t border-slate-200 pt-8 flex flex-col md:flex-row md:items-end justify-between gap-4">
+          <div className="max-w-2xl">
+            <h2 className="text-2xl font-semibold tracking-tight text-slate-900 text-balance">
+              Nach dem Login vollständig verfügbar
+            </h2>
+            <p className="mt-1.5 text-sm text-slate-600 leading-relaxed">
+              Um Code, Secrets, private Agents, Button-Sites und Governance-Aktionen zuverlässig an dein Konto zu binden, bleiben alle Werkzeuge bis zum Login verborgen.
+            </p>
+          </div>
+          <div className="text-xs text-slate-500">
+            Vier integrierte Module hinter einem Login
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
+          <div className="md:col-span-7 bg-white border border-slate-200 rounded-xl p-6 space-y-2">
+            <div className="text-xs text-slate-500">01. Forensik &amp; Deployment</div>
+            <h3 className="text-lg font-semibold text-slate-900">
+              Code-Plagiat-Scanner, Ordner-Analyse &amp; Launchpad
+            </h3>
+            <p className="text-sm text-slate-600 leading-relaxed">
+              Durchsuche Dateien, komplette Repositories, GitHub-Konten und Web-Quellen nach Übereinstimmungen, erstelle eigene Agent-Profile und generiere ausführbare Python-Skripte.
+            </p>
+          </div>
+
+          <div className="md:col-span-5 bg-white border border-slate-200 rounded-xl p-6 space-y-2">
+            <div className="text-xs text-slate-500">02. System-Agent</div>
+            <h3 className="text-lg font-semibold text-slate-900">
+              aAgent Workspace &amp; DIN-A4 Vollfokus-Chat
+            </h3>
+            <p className="text-sm text-slate-600 leading-relaxed">
+              Schreiben, Codieren, Git-Workflows (Push, Pull, Merge), automatische Secret-Erkennung für Settings sowie Live Button-Sites &amp; Insights.
+            </p>
+          </div>
+
+          <div className="md:col-span-5 bg-white border border-slate-200 rounded-xl p-6 space-y-2">
+            <div className="text-xs text-slate-500">03. Store, Voting &amp; Chain</div>
+            <h3 className="text-lg font-semibold text-slate-900">
+              Agent Center, PQC-Blockchain &amp; Community-Arena
+            </h3>
+            <p className="text-sm text-slate-600 leading-relaxed">
+              Live Block-Explorer ab Genesis-Block #1, .ai.agent-Domain-Identitäten, OAuth-Client-Verwaltung und gamifiziertes Community-Voting mit Rängen und XP.
+            </p>
+          </div>
+
+          <div className="md:col-span-7 bg-white border border-slate-200 rounded-xl p-6 space-y-2">
+            <div className="text-xs text-slate-500">04. Wachsende Historie &amp; Vault</div>
+            <h3 className="text-lg font-semibold text-slate-900">
+              Settings-Tresor &amp; selbstwachsende Dokumentation
+            </h3>
+            <p className="text-sm text-slate-600 leading-relaxed">
+              Getrennter Tresor für API-Secrets und Wallet-Phrasen mit Tutorial-Leitsystem sowie eine Dokumentation, die jede Code-Änderung unveränderlich fortschreibt.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {/* SECTION 3: Exclusive Interactive Gate — Login & Connect */}
+      <section
+        id="landing-access-panel"
+        className="bg-white border border-slate-200 rounded-xl overflow-hidden"
+      >
+        <div className="px-6 py-4 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-2">
+            <Lock className="w-4 h-4 text-blue-700" aria-hidden="true" />
+            <h2 className="text-base font-semibold text-slate-900">
+              Zugang freischalten — Anmelden oder Verbinden
+            </h2>
+          </div>
+
+          <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
+            <button
+              type="button"
+              onClick={() => onChangeFocus('login')}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                centerFocus === 'login'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Anmelden (Login)</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangeFocus('connect')}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                centerFocus === 'connect'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Verbinden (Connect)</span>
+            </button>
+          </div>
+        </div>
+
+        {centerFocus === 'login' ? (
+          <div className="p-6 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+            <div className="lg:col-span-5 space-y-4">
+              <h3 className="text-sm font-semibold text-slate-900">
+                Zwei gleichwertige Konto-Arten
+              </h3>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Melde dich wahlweise klassisch mit <strong>Benutzername &amp; Passwort</strong> oder kryptografisch mit <strong>Wallet-Adresse &amp; Recovery-Phrase</strong> an. Nach dem Einloggen werden alle Scanner-, aAgent-, Store-, Explorer- und Dokumentations-Ansichten sofort aktiviert.
+              </p>
+
+              <div className="pt-2 space-y-2">
+                <label
+                  htmlFor="landing-auth-routing"
+                  className="block text-xs font-medium text-slate-700"
+                >
+                  Login- &amp; Cloud-Routing (Full ↔ Less Cloud)
+                </label>
+                <select
+                  id="landing-auth-routing"
+                  value={backendPreference}
+                  onChange={(e) => onChangeBackendPreference(e.target.value as BackendPreference)}
+                  className="w-full px-3 py-2 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                >
+                  <option value="auto">Auto-Failover (Full ↔ Less Cloud)</option>
+                  <option value="serverfull">Full Cloud (/api/*)</option>
+                  <option value="serverless">Less Cloud (/serverless/api/*)</option>
+                </select>
+              </div>
+            </div>
+
+            <form onSubmit={(e) => void handleAuthSubmit(e)} className="lg:col-span-7 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
+                  <button
+                    type="button"
+                    onClick={() => setAuthKind('credentials')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      authKind === 'credentials'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Nutzername &amp; Passwort</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAuthKind('wallet')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      authKind === 'wallet'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Wallet className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Wallet &amp; Phrase</span>
+                  </button>
+                </div>
+
+                <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+                  <button
+                    type="button"
+                    onClick={() => setAuthMode('login')}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      authMode === 'login'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Einloggen
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAuthMode('register')}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      authMode === 'register'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Neu anlegen
+                  </button>
+                </div>
+              </div>
+
+              {authKind === 'credentials' ? (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label
+                        htmlFor="landing-username"
+                        className="block text-xs font-medium text-slate-700 mb-1"
+                      >
+                        Nutzername
+                      </label>
+                      <input
+                        id="landing-username"
+                        type="text"
+                        required
+                        minLength={3}
+                        maxLength={32}
+                        value={username}
+                        onChange={(e) => setUsername(e.target.value)}
+                        placeholder="z. B. RFOF-NETWORK"
+                        autoComplete="username"
+                        className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="landing-password"
+                        className="block text-xs font-medium text-slate-700 mb-1"
+                      >
+                        Passwort (mind. 8 Zeichen)
+                      </label>
+                      <input
+                        id="landing-password"
+                        type="password"
+                        required
+                        minLength={8}
+                        maxLength={128}
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="••••••••"
+                        autoComplete={authMode === 'login' ? 'current-password' : 'new-password'}
+                        className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      />
+                    </div>
+                  </div>
+
+                  {authMode === 'register' && (
+                    <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={createSystemWalletOnReg}
+                        onChange={(e) => setCreateSystemWalletOnReg(e.target.checked)}
+                        className="mt-0.5 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                      />
+                      <span>
+                        Systemseitige PQC-Krypto-Wallet &amp; 12-Wort-Recovery-Phrase automatisch miterstellen und sicher in den Settings ablegen
+                      </span>
+                    </label>
+                  )}
+                </>
+              ) : (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label
+                        htmlFor="landing-wallet-address"
+                        className="block text-xs font-medium text-slate-700 mb-1"
+                      >
+                        {authMode === 'login'
+                          ? 'Krypto-Wallet-Adresse (ct1...)'
+                          : 'Krypto-Wallet-Adresse (optional — leer für Neu-Anlage)'}
+                      </label>
+                      <input
+                        id="landing-wallet-address"
+                        type="text"
+                        required={authMode === 'login'}
+                        value={walletAddressInput}
+                        onChange={(e) => setWalletAddressInput(e.target.value)}
+                        placeholder="ct1... oder leer lassen"
+                        className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="landing-wallet-phrase"
+                        className="block text-xs font-medium text-slate-700 mb-1"
+                      >
+                        {authMode === 'login'
+                          ? 'Recovery-Phrase (12 Wörter)'
+                          : 'Eigene Phrase (oder leer lassen)'}
+                      </label>
+                      <input
+                        id="landing-wallet-phrase"
+                        type="password"
+                        required={authMode === 'login'}
+                        value={walletPhraseInput}
+                        onChange={(e) => setWalletPhraseInput(e.target.value)}
+                        placeholder="wort1 wort2 ... wort12"
+                        className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {authError && (
+                <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+                  {authError}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="submit"
+                  disabled={authLoading}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {authMode === 'login' ? (
+                    <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
+                  ) : (
+                    <UserPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                  <span>
+                    {authLoading
+                      ? 'Authentifiziere...'
+                      : authMode === 'login'
+                      ? 'Jetzt anmelden & freischalten'
+                      : 'Konto anlegen & freischalten'}
+                  </span>
+                </button>
+              </div>
+            </form>
+          </div>
+        ) : (
+          <div className="p-6 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+            <div className="lg:col-span-5 space-y-3">
+              <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                <Wallet className="w-4 h-4 text-blue-700" aria-hidden="true" />
+                <span>Connect — System-Wallet &amp; Cloud-Brücke</span>
+              </div>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                <strong>Verbinden</strong> erzeugt eine systemseitige Krypto-Wallet samt 12-Wort-Phrase und Post-Quantum-.ai.agent-Identität oder prüft die Verbindung zur Serverfull- und Serverless-Cloud, bevor du die Plattform betrittst.
+              </p>
+
+              <div className="pt-2 space-y-2">
+                <label
+                  htmlFor="landing-connect-routing"
+                  className="block text-xs font-medium text-slate-700"
+                >
+                  Ziel-Cloud für Connect
+                </label>
+                <select
+                  id="landing-connect-routing"
+                  value={backendPreference}
+                  onChange={(e) => onChangeBackendPreference(e.target.value as BackendPreference)}
+                  className="w-full px-3 py-2 text-xs font-medium bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                >
+                  <option value="auto">Auto-Failover (Full ↔ Less Cloud)</option>
+                  <option value="serverfull">Full Cloud (/api/*)</option>
+                  <option value="serverless">Less Cloud (/serverless/api/*)</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="lg:col-span-7 space-y-4">
+              <div className="border border-slate-200 rounded-xl p-5 bg-slate-50/50 space-y-4">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    1. Mit System-Wallet direkt verbinden &amp; anmelden
+                  </h3>
+                  <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                    Erstellt sofort eine neue Post-Quantum-Wallet inkl. Recovery-Phrase ohne vorheriges Formular und schaltet alle Bereiche von CodeTrace frei.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    disabled={authLoading}
+                    onClick={() => void onWalletRegister({ generateSystemWallet: true })}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Wallet className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>
+                      {authLoading
+                        ? 'Erzeuge System-Wallet...'
+                        : 'System-Wallet verbinden & eintreten'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthKind('wallet');
+                      setAuthMode('login');
+                      onChangeFocus('login');
+                    }}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Bestehende Wallet-Phrase eingeben</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="border border-slate-200 rounded-xl p-5 bg-white space-y-3">
+                <h3 className="text-sm font-semibold text-slate-900">
+                  2. Cloud-Verbindung vorab prüfen (Full ↔ Less Cloud)
+                </h3>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={isTestingConnect}
+                    onClick={() => void handleRunConnectCheck('serverfull')}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium bg-white border border-slate-200 rounded-lg text-slate-800 hover:bg-slate-50 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Server className="w-3.5 h-3.5 text-blue-700" aria-hidden="true" />
+                    <span>Full Cloud verbinden</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isTestingConnect}
+                    onClick={() => void handleRunConnectCheck('serverless')}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium bg-white border border-slate-200 rounded-lg text-slate-800 hover:bg-slate-50 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Cloud className="w-3.5 h-3.5 text-blue-700" aria-hidden="true" />
+                    <span>Less Cloud verbinden</span>
+                  </button>
+                </div>
+
+                {connectMessage && (
+                  <div className="flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
+                    <CheckCircle2 className="w-4 h-4 text-blue-700 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>{connectMessage}</span>
+                  </div>
+                )}
+
+                {authError && (
+                  <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+                    {authError}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
