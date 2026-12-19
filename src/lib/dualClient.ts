@@ -2,6 +2,7 @@ import {
   buildLineDiff,
   extractBestMatchingWindow,
 } from '../../shared/similarity';
+import type { DeterministicMultiLinkTopology } from '../../shared/pqcBlockchain';
 import type { HistoryEntry } from '../components/HistoryView';
 import type {
   AccountVaultInfo,
@@ -36,13 +37,20 @@ import type {
 } from '../types/scanner';
 import {
   mirrorAnchorBlock,
+  mirrorCacheGlobalChain,
+  mirrorCacheGlobalEcosystemStats,
+  mirrorCacheGlobalGovernance,
+  mirrorCacheGlobalStore,
+  mirrorClearPendingSyncBlocks,
   mirrorDeployStoreAgent,
   mirrorFetchAuthMe,
   mirrorGetChainLedger,
+  mirrorGetDeterministicTopology,
   mirrorGetDocsLedger,
   mirrorGetEcosystemStats,
   mirrorGetEvolutionState,
   mirrorGetGovernanceCatalog,
+  mirrorGetPendingSyncBlocks,
   mirrorGetStoreAgents,
   mirrorGetVault,
   mirrorGetWorkspace,
@@ -448,6 +456,131 @@ export async function fetchEnvironmentReadiness(
   };
 }
 
+const reconcileInFlight = new Map<ChainNetworkId, Promise<void>>();
+
+export async function reconcileMirrorWithCloud(
+  config: DualBackendConfig,
+  network: ChainNetworkId = 'mainnet'
+): Promise<{
+  reconciledCount: number;
+  topology: DeterministicMultiLinkTopology;
+  chain?: ChainLedgerStatus;
+  runtime: RuntimeTarget;
+}> {
+  const pending = mirrorGetPendingSyncBlocks(network);
+  if (
+    pending.length === 0 ||
+    config.preference === 'offline' ||
+    (typeof navigator !== 'undefined' && navigator.onLine === false)
+  ) {
+    return {
+      reconciledCount: 0,
+      topology: mirrorGetDeterministicTopology(network),
+      runtime: pending.length === 0 ? 'serverfull' : 'offline',
+    };
+  }
+
+  try {
+    const { response, runtime } = await fetchWithDualFailover(
+      '/api/sync/reconcile',
+      {
+        method: 'POST',
+        headers: buildAuthHeaders(config, true),
+        body: JSON.stringify({
+          network,
+          sourceOrigin: typeof window !== 'undefined' ? window.location.hostname : 'codetrace-client',
+          pendingBlocks: pending.map((b) => ({
+            actionType: b.actionType,
+            actorDisplayName: b.actorDisplayName,
+            walletAddress: b.walletAddress,
+            entityType: b.entityType,
+            agentDomain: b.agentDomain,
+            pqcStrategy: b.pqcStrategy,
+            summary: b.summary,
+            payload: {
+              payloadHash: b.payloadHash,
+              localIndex: b.index,
+              localBlockHash: b.blockHash,
+            },
+          })),
+        }),
+      },
+      config
+    );
+    const data = (await parseJsonSafe(response)) as {
+      reconciledCount?: number;
+      topology?: DeterministicMultiLinkTopology;
+      chain?: ChainLedgerStatus;
+      error?: string;
+    };
+    if (!response.ok || !data.chain) {
+      throw serverError(
+        data.error || `Mirror-Abgleich fehlgeschlagen (${response.status}).`,
+        response.status
+      );
+    }
+    mirrorClearPendingSyncBlocks(network, data.chain);
+    return {
+      reconciledCount: data.reconciledCount ?? pending.length,
+      topology: data.topology || mirrorGetDeterministicTopology(network),
+      chain: data.chain,
+      runtime,
+    };
+  } catch {
+    return {
+      reconciledCount: 0,
+      topology: mirrorGetDeterministicTopology(network),
+      runtime: 'offline',
+    };
+  }
+}
+
+function scheduleReconcileMirrorWithCloud(
+  config: DualBackendConfig,
+  network: ChainNetworkId = 'mainnet'
+): void {
+  if (mirrorGetPendingSyncBlocks(network).length === 0) return;
+  if (reconcileInFlight.has(network)) return;
+  const task = reconcileMirrorWithCloud(config, network)
+    .then(() => undefined)
+    .catch(() => undefined)
+    .finally(() => {
+      reconcileInFlight.delete(network);
+    });
+  reconcileInFlight.set(network, task);
+}
+
+export async function fetchDeterministicTopology(
+  config: DualBackendConfig,
+  network: ChainNetworkId = 'mainnet'
+): Promise<{ topology: DeterministicMultiLinkTopology; runtime: RuntimeTarget }> {
+  return withMirrorFallback(
+    config,
+    async () => {
+      const { response, runtime } = await fetchWithDualFailover(
+        `/api/chain/topology?network=${encodeURIComponent(network)}`,
+        {
+          method: 'GET',
+          headers: buildAuthHeaders(config, false),
+        },
+        config
+      );
+      const data = (await parseJsonSafe(response)) as {
+        topology?: DeterministicMultiLinkTopology;
+        error?: string;
+      };
+      if (!response.ok || !data.topology) {
+        throw serverError(
+          data.error || `Topologie konnte nicht geladen werden (${response.status}).`,
+          response.status
+        );
+      }
+      return { topology: data.topology, runtime };
+    },
+    () => ({ topology: mirrorGetDeterministicTopology(network), runtime: 'offline' })
+  );
+}
+
 export async function fetchEcosystemStats(
   config: DualBackendConfig,
   network: ChainNetworkId = 'mainnet'
@@ -473,6 +606,8 @@ export async function fetchEcosystemStats(
           response.status
         );
       }
+      mirrorCacheGlobalEcosystemStats(network, data.stats);
+      scheduleReconcileMirrorWithCloud(config, network);
       return { stats: data.stats, runtime };
     },
     async () => ({
@@ -898,6 +1033,8 @@ export async function fetchBlockchainLedger(
           response.status
         );
       }
+      mirrorCacheGlobalChain(data);
+      scheduleReconcileMirrorWithCloud(config, network);
       return { ...data, runtime };
     },
     async () => {
@@ -1135,6 +1272,7 @@ export async function fetchGovernanceCatalog(
           response.status
         );
       }
+      mirrorCacheGlobalGovernance(data.catalog);
       return { catalog: data.catalog, runtime };
     },
     () => ({ catalog: mirrorGetGovernanceCatalog(), runtime: 'offline' })
@@ -1538,7 +1676,9 @@ export async function fetchStoreAgents(
       if (!response.ok) {
         throw serverError(data.error || 'Agent Store konnte nicht geladen werden.', response.status);
       }
-      return { items: Array.isArray(data.items) ? data.items : [], runtime };
+      const items = Array.isArray(data.items) ? data.items : [];
+      mirrorCacheGlobalStore(items);
+      return { items, runtime };
     },
     () => ({ items: mirrorGetStoreAgents(), runtime: 'offline' })
   );

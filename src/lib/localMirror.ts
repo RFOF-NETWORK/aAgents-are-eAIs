@@ -1,10 +1,13 @@
 import {
   ADMIN_AGENT_DOMAIN,
   ADMIN_AGENT_WALLET,
+  buildCanonicalFoundationBlocks,
+  buildDeterministicMultiLinkTopology,
   buildPqcChainBlock,
   CHAIN_NETWORKS,
   computeChainWalletAnalytics,
   deriveSystemWalletAddress,
+  type DeterministicMultiLinkTopology,
   generateRecoveryPhrase,
   normalizeChainNetwork,
   normalizeWalletPhrase,
@@ -18,6 +21,7 @@ import {
 import { createStarterAAgentWorkspace } from '../../shared/secretVault';
 import type {
   AccountVaultInfo,
+  AgentEntityType,
   AuthUser,
   ChainActionType,
   ChainBlock,
@@ -49,12 +53,23 @@ interface MirrorStoredAccount {
   createdAt: string;
 }
 
+interface MirrorCachedGlobalState {
+  chains: Partial<Record<ChainNetworkId, ChainLedgerStatus>>;
+  stats: Partial<Record<ChainNetworkId, EcosystemPublicStats>>;
+  governance?: GovernanceCatalogState;
+  storeAgents?: StoreAgentApp[];
+  topology?: Partial<Record<ChainNetworkId, DeterministicMultiLinkTopology>>;
+  syncedAt?: string;
+}
+
 interface MirrorDbState {
   accounts: Record<string, MirrorStoredAccount>;
   workspaces: Record<string, UserWorkspaceData>;
   storeAgents: StoreAgentApp[];
   mainnetBlocks: ChainBlock[];
   testnetBlocks: ChainBlock[];
+  pendingSyncBlocks: Record<ChainNetworkId, ChainBlock[]>;
+  cachedGlobal: MirrorCachedGlobalState;
   governance: GovernanceCatalogState;
 }
 
@@ -142,6 +157,8 @@ function readMirrorDb(): MirrorDbState {
     storeAgents: defaultStoreAgents(),
     mainnetBlocks: [],
     testnetBlocks: [],
+    pendingSyncBlocks: { mainnet: [], testnet: [] },
+    cachedGlobal: { chains: {}, stats: {}, topology: {} },
     governance: gov,
   };
   if (typeof window === 'undefined') return fallback;
@@ -149,6 +166,10 @@ function readMirrorDb(): MirrorDbState {
     const raw = window.localStorage.getItem(MIRROR_STORAGE_KEY);
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<MirrorDbState>;
+    const pendingRaw = parsed.pendingSyncBlocks as
+      | Partial<Record<ChainNetworkId, ChainBlock[]>>
+      | undefined;
+    const cachedRaw = parsed.cachedGlobal as Partial<MirrorCachedGlobalState> | undefined;
     return {
       accounts: parsed.accounts && typeof parsed.accounts === 'object' ? parsed.accounts : {},
       workspaces: parsed.workspaces && typeof parsed.workspaces === 'object' ? parsed.workspaces : {},
@@ -158,6 +179,19 @@ function readMirrorDb(): MirrorDbState {
           : fallback.storeAgents,
       mainnetBlocks: Array.isArray(parsed.mainnetBlocks) ? parsed.mainnetBlocks : [],
       testnetBlocks: Array.isArray(parsed.testnetBlocks) ? parsed.testnetBlocks : [],
+      pendingSyncBlocks: {
+        mainnet: Array.isArray(pendingRaw?.mainnet) ? pendingRaw.mainnet : [],
+        testnet: Array.isArray(pendingRaw?.testnet) ? pendingRaw.testnet : [],
+      },
+      cachedGlobal: {
+        chains: cachedRaw?.chains && typeof cachedRaw.chains === 'object' ? cachedRaw.chains : {},
+        stats: cachedRaw?.stats && typeof cachedRaw.stats === 'object' ? cachedRaw.stats : {},
+        governance: cachedRaw?.governance?.items ? cachedRaw.governance : undefined,
+        storeAgents: Array.isArray(cachedRaw?.storeAgents) ? cachedRaw.storeAgents : undefined,
+        topology:
+          cachedRaw?.topology && typeof cachedRaw.topology === 'object' ? cachedRaw.topology : {},
+        syncedAt: typeof cachedRaw?.syncedAt === 'string' ? cachedRaw.syncedAt : undefined,
+      },
       governance: parsed.governance?.items ? parsed.governance : gov,
     };
   } catch {
@@ -178,91 +212,49 @@ async function ensureMirrorChainSeeded(
   db: MirrorDbState,
   network: ChainNetworkId
 ): Promise<ChainBlock[]> {
-  const list = network === 'testnet' ? db.testnetBlocks : db.mainnetBlocks;
-  if (list.length >= 6) return list;
+  const canonical = await buildCanonicalFoundationBlocks(network);
+  const existing = network === 'testnet' ? db.testnetBlocks : db.mainnetBlocks;
+  const isCanonicalAligned =
+    existing.length >= canonical.length &&
+    existing[0]?.index === 0 &&
+    existing[0]?.blockHash === canonical[0].blockHash &&
+    existing[canonical.length - 1]?.blockHash === canonical[canonical.length - 1].blockHash;
 
-  const netMeta = CHAIN_NETWORKS[network];
-  const baseTime = Date.parse('2026-01-01T00:00:00.000Z');
-  const specs: Array<{
-    actionType: ChainActionType;
-    actorDisplayName: string;
-    walletAddress: string;
-    entityType: 'admin-agent' | 'system-agent';
-    agentDomain: string;
-    summary: string;
-  }> = [
-    {
-      actionType: 'GENESIS',
-      actorDisplayName: '@RFOF-NETWORK',
-      walletAddress: netMeta.adminWallet,
-      entityType: 'admin-agent',
-      agentDomain: netMeta.adminDomain,
-      summary: `Genesis-Block #1 (${netMeta.label}) für CodeTrace PQC-Blockchain & Identitätsregister.`,
-    },
-    {
-      actionType: 'WALLET_CREATED',
-      actorDisplayName: 'aAgent System',
-      walletAddress: netMeta.systemWallet,
-      entityType: 'system-agent',
-      agentDomain: netMeta.systemDomain,
-      summary: `System-Wallet Aktivierung für autonomen Agenten aAgent (${netMeta.label}).`,
-    },
-    {
-      actionType: 'IDENTITY_LINKED',
-      actorDisplayName: '@RFOF-NETWORK',
-      walletAddress: netMeta.adminWallet,
-      entityType: 'admin-agent',
-      agentDomain: netMeta.adminDomain,
-      summary: 'Verknüpfung der Domain-Registry (.ai.agent) & Dual-Cloud-Konsens.',
-    },
-    {
-      actionType: 'STORE_DEPLOY',
-      actorDisplayName: '@RFOF-NETWORK',
-      walletAddress: netMeta.adminWallet,
-      entityType: 'admin-agent',
-      agentDomain: netMeta.adminDomain,
-      summary: 'Veröffentlichung der offiziellen System-Agent-Module im Agent Center.',
-    },
-    {
-      actionType: 'CODETRACE_AUDIT',
-      actorDisplayName: 'aAgent System',
-      walletAddress: netMeta.systemWallet,
-      entityType: 'system-agent',
-      agentDomain: netMeta.systemDomain,
-      summary: 'Verifikation der forensischen Scan-Pipelines & Post-Quantum-Signaturen.',
-    },
-    {
-      actionType: 'SYSTEM_HEARTBEAT',
-      actorDisplayName: 'aAgent System',
-      walletAddress: netMeta.systemWallet,
-      entityType: 'system-agent',
-      agentDomain: netMeta.systemDomain,
-      summary: `Kontinuierlicher 24/7 Heartbeat-Block (${netMeta.label}).`,
-    },
-  ];
-
-  const rebuilt: ChainBlock[] = [];
-  let prevHash = '0'.repeat(128);
-  for (let i = 0; i < specs.length; i++) {
-    const spec = specs[i];
-    const blk = await buildPqcChainBlock({
-      index: i + 1,
-      network,
-      prevHash,
-      pqcStrategy: 'hybrid-ml-dsa-87',
-      actionType: spec.actionType,
-      actorDisplayName: spec.actorDisplayName,
-      walletAddress: spec.walletAddress,
-      entityType: spec.entityType,
-      agentDomain: spec.agentDomain,
-      payload: { seedIndex: i + 1, network },
-      summary: spec.summary,
-      timestamp: new Date(baseTime + i * 18_000).toISOString(),
-    });
-    rebuilt.push(blk);
-    prevHash = blk.blockHash;
+  if (isCanonicalAligned) {
+    return existing;
   }
 
+  // Upgrade any legacy or empty mirror chain to the exact canonical Foundation Blocks #0..#5
+  // and re-chain any pending unsynced local blocks cleanly on top.
+  const rebuilt: ChainBlock[] = [...canonical];
+  const pending = db.pendingSyncBlocks[network] || [];
+  const reChainedPending: ChainBlock[] = [];
+  for (const p of pending) {
+    const prev = rebuilt[rebuilt.length - 1];
+    const blk = await buildPqcChainBlock({
+      index: prev.index + 1,
+      network,
+      prevHash: prev.blockHash,
+      pqcStrategy: p.pqcStrategy || 'hybrid-ml-dsa-87',
+      actionType: p.actionType || 'WALLET_EXT_SYNC',
+      actorDisplayName: p.actorDisplayName || 'Mirror User',
+      walletAddress: p.walletAddress || CHAIN_NETWORKS[network].systemWallet,
+      entityType: p.entityType || 'user-agent',
+      agentDomain: p.agentDomain,
+      payload: {
+        pendingMirrorSync: true,
+        network,
+        localIndex: p.index,
+        localPayloadHash: p.payloadHash,
+      },
+      summary: p.summary,
+      timestamp: p.timestamp,
+    });
+    rebuilt.push(blk);
+    reChainedPending.push(blk);
+  }
+
+  db.pendingSyncBlocks[network] = reChainedPending;
   if (network === 'testnet') {
     db.testnetBlocks = rebuilt;
   } else {
@@ -363,7 +355,7 @@ export async function mirrorRegisterWallet(params: {
   const blocks = await ensureMirrorChainSeeded(db, 'mainnet');
   const prevHash = blocks[blocks.length - 1]?.blockHash || '0'.repeat(128);
   const newBlk = await buildPqcChainBlock({
-    index: (blocks[blocks.length - 1]?.index || 0) + 1,
+    index: (blocks[blocks.length - 1]?.index ?? -1) + 1,
     network: 'mainnet',
     prevHash,
     pqcStrategy,
@@ -375,6 +367,7 @@ export async function mirrorRegisterWallet(params: {
     summary: `System-Wallet ${shortId} im Mirror-Modus erstellt & verankert.`,
   });
   db.mainnetBlocks = [...blocks, newBlk];
+  db.pendingSyncBlocks.mainnet = [...(db.pendingSyncBlocks.mainnet || []), newBlk].slice(-24);
   writeMirrorDb(db);
 
   const user = toAuthUser(acc);
@@ -564,6 +557,71 @@ export function mirrorGetVault(user: AuthUser): AccountVaultInfo {
   };
 }
 
+export function mirrorGetDeterministicTopology(
+  network: ChainNetworkId = 'mainnet'
+): DeterministicMultiLinkTopology {
+  const net = normalizeChainNetwork(network);
+  const db = readMirrorDb();
+  return db.cachedGlobal.topology?.[net] || buildDeterministicMultiLinkTopology(net);
+}
+
+export function mirrorGetPendingSyncBlocks(network: ChainNetworkId = 'mainnet'): ChainBlock[] {
+  const net = normalizeChainNetwork(network);
+  const db = readMirrorDb();
+  return db.pendingSyncBlocks[net] || [];
+}
+
+export function mirrorClearPendingSyncBlocks(
+  network: ChainNetworkId,
+  reconciledChain?: ChainLedgerStatus
+): void {
+  const net = normalizeChainNetwork(network);
+  const db = readMirrorDb();
+  db.pendingSyncBlocks[net] = [];
+  if (reconciledChain) {
+    db.cachedGlobal.chains[net] = reconciledChain;
+    db.cachedGlobal.syncedAt = new Date().toISOString();
+  }
+  writeMirrorDb(db);
+}
+
+export function mirrorCacheGlobalChain(chain: ChainLedgerStatus): void {
+  const net = normalizeChainNetwork(chain.network);
+  const db = readMirrorDb();
+  db.cachedGlobal.chains[net] = chain;
+  db.cachedGlobal.topology = {
+    ...(db.cachedGlobal.topology || {}),
+    [net]: buildDeterministicMultiLinkTopology(net),
+  };
+  db.cachedGlobal.syncedAt = new Date().toISOString();
+  writeMirrorDb(db);
+}
+
+export function mirrorCacheGlobalEcosystemStats(
+  network: ChainNetworkId,
+  stats: EcosystemPublicStats
+): void {
+  const net = normalizeChainNetwork(network);
+  const db = readMirrorDb();
+  db.cachedGlobal.stats[net] = stats;
+  db.cachedGlobal.syncedAt = new Date().toISOString();
+  writeMirrorDb(db);
+}
+
+export function mirrorCacheGlobalGovernance(catalog: GovernanceCatalogState): void {
+  const db = readMirrorDb();
+  db.cachedGlobal.governance = catalog;
+  db.cachedGlobal.syncedAt = new Date().toISOString();
+  writeMirrorDb(db);
+}
+
+export function mirrorCacheGlobalStore(items: StoreAgentApp[]): void {
+  const db = readMirrorDb();
+  db.cachedGlobal.storeAgents = items;
+  db.cachedGlobal.syncedAt = new Date().toISOString();
+  writeMirrorDb(db);
+}
+
 export async function mirrorGetChainLedger(
   network: ChainNetworkId = 'mainnet'
 ): Promise<ChainLedgerStatus> {
@@ -572,6 +630,19 @@ export async function mirrorGetChainLedger(
   const db = readMirrorDb();
   const mainBlocks = await ensureMirrorChainSeeded(db, 'mainnet');
   const testBlocks = await ensureMirrorChainSeeded(db, 'testnet');
+  const canonicalFoundation = await buildCanonicalFoundationBlocks(net);
+  const pending = db.pendingSyncBlocks[net] || [];
+  const cached = db.cachedGlobal.chains[net];
+
+  // If we have a verified global snapshot cached and no pending local blocks, surface the synced global height
+  // while guaranteeing deterministic Foundation Blocks #0..#5 match canonical hashes bit-for-bit.
+  if (cached && pending.length === 0) {
+    return {
+      ...cached,
+      foundationBlocks: canonicalFoundation,
+    };
+  }
+
   const activeBlocks = net === 'testnet' ? testBlocks : mainBlocks;
   const check = await verifyBlockchainLedger(activeBlocks);
   const analytics = computeChainWalletAnalytics(activeBlocks);
@@ -579,11 +650,11 @@ export async function mirrorGetChainLedger(
   return {
     network: net,
     chainId: netMeta.chainId,
-    blockHeight: activeBlocks[activeBlocks.length - 1]?.index ?? 6,
+    blockHeight: activeBlocks[activeBlocks.length - 1]?.index ?? 5,
     verified: check.verified,
     brokenAtIndex: check.brokenAtIndex,
     blocks: [...activeBlocks].reverse(),
-    foundationBlocks: activeBlocks.slice(0, 6),
+    foundationBlocks: canonicalFoundation,
     analytics,
     autonomousSystemWallet: netMeta.systemWallet,
     autonomousDomain: netMeta.systemDomain,
@@ -592,7 +663,10 @@ export async function mirrorGetChainLedger(
         network: 'mainnet',
         chainId: CHAIN_NETWORKS.mainnet.chainId,
         label: 'Mainnet',
-        blockHeight: mainBlocks[mainBlocks.length - 1]?.index ?? 6,
+        blockHeight:
+          db.cachedGlobal.chains.mainnet?.blockHeight ??
+          mainBlocks[mainBlocks.length - 1]?.index ??
+          5,
         verified: true,
         autonomousBlocksCount: mainBlocks.filter((b) => b.entityType === 'system-agent').length,
         intervalSeconds: CHAIN_NETWORKS.mainnet.blockIntervalSeconds,
@@ -601,7 +675,10 @@ export async function mirrorGetChainLedger(
         network: 'testnet',
         chainId: CHAIN_NETWORKS.testnet.chainId,
         label: 'Testnet',
-        blockHeight: testBlocks[testBlocks.length - 1]?.index ?? 6,
+        blockHeight:
+          db.cachedGlobal.chains.testnet?.blockHeight ??
+          testBlocks[testBlocks.length - 1]?.index ??
+          5,
         verified: true,
         autonomousBlocksCount: testBlocks.filter((b) => b.entityType === 'system-agent').length,
         intervalSeconds: CHAIN_NETWORKS.testnet.blockIntervalSeconds,
@@ -618,20 +695,27 @@ export async function mirrorAnchorBlock(params: {
   pqcStrategy?: PqcStrategyId;
   actorDisplayName?: string;
   walletAddress?: string;
+  entityType?: AgentEntityType;
 }): Promise<{ block: ChainBlock; chain: ChainLedgerStatus }> {
   const net = normalizeChainNetwork(params.network);
   const db = readMirrorDb();
   const list = await ensureMirrorChainSeeded(db, net);
+  const actor = params.actorDisplayName || 'Mirror User';
+  const isRfofAdmin = actor.trim().toLowerCase() === '@rfof-network' || actor.trim().toLowerCase() === 'rfof-network';
+  const resolvedEntity: AgentEntityType =
+    params.entityType || (isRfofAdmin ? 'admin-agent' : 'user-agent');
   const prevHash = list[list.length - 1]?.blockHash || '0'.repeat(128);
   const block = await buildPqcChainBlock({
-    index: (list[list.length - 1]?.index || 0) + 1,
+    index: (list[list.length - 1]?.index ?? -1) + 1,
     network: net,
     prevHash,
     pqcStrategy: params.pqcStrategy || 'hybrid-ml-dsa-87',
     actionType: params.actionType || 'CODETRACE_AUDIT',
-    actorDisplayName: params.actorDisplayName || 'Mirror User',
-    walletAddress: params.walletAddress || CHAIN_NETWORKS[net].systemWallet,
-    entityType: 'user-agent',
+    actorDisplayName: actor,
+    walletAddress:
+      params.walletAddress ||
+      (isRfofAdmin ? CHAIN_NETWORKS[net].adminWallet : CHAIN_NETWORKS[net].systemWallet),
+    entityType: resolvedEntity,
     payload: params.payload ?? {},
     summary: params.summary || 'Lokaler Mirror PQC-Anker.',
   });
@@ -640,6 +724,7 @@ export async function mirrorAnchorBlock(params: {
   } else {
     db.mainnetBlocks = [...list, block];
   }
+  db.pendingSyncBlocks[net] = [...(db.pendingSyncBlocks[net] || []), block].slice(-24);
   writeMirrorDb(db);
   const chain = await mirrorGetChainLedger(net);
   return { block, chain };
@@ -647,12 +732,16 @@ export async function mirrorAnchorBlock(params: {
 
 export function mirrorGetGovernanceCatalog(): GovernanceCatalogState {
   const db = readMirrorDb();
-  return db.governance;
+  return db.cachedGlobal.governance || db.governance;
 }
 
 export function mirrorGetStoreAgents(): StoreAgentApp[] {
   const db = readMirrorDb();
-  return db.storeAgents;
+  const cached = db.cachedGlobal.storeAgents || [];
+  if (cached.length === 0) return db.storeAgents;
+  const seen = new Set(cached.map((s) => s.id));
+  const localExtras = db.storeAgents.filter((s) => s.id.startsWith('store-mirror-') && !seen.has(s.id));
+  return [...localExtras, ...cached];
 }
 
 export function mirrorDeployStoreAgent(
@@ -679,7 +768,13 @@ export function mirrorDeployStoreAgent(
 export async function mirrorGetEcosystemStats(
   network: ChainNetworkId = 'mainnet'
 ): Promise<EcosystemPublicStats> {
-  const chain = await mirrorGetChainLedger(network);
+  const net = normalizeChainNetwork(network);
+  const db = readMirrorDb();
+  const pending = db.pendingSyncBlocks[net] || [];
+  if (db.cachedGlobal.stats[net] && pending.length === 0) {
+    return db.cachedGlobal.stats[net]!;
+  }
+  const chain = await mirrorGetChainLedger(net);
   const gov = mirrorGetGovernanceCatalog();
   const store = mirrorGetStoreAgents();
   const blocksAsc = [...chain.blocks].reverse();

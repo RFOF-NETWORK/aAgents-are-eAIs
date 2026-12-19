@@ -521,3 +521,217 @@ export async function verifyBlockchainLedger(blocks: ChainBlock[]): Promise<{
   return { verified: true, checkedBlocks: ordered.length };
 }
 
+export interface DeterministicMultiLinkTopology {
+  network: ChainNetworkId;
+  chainId: string;
+  adminIsUser: true;
+  entities: {
+    admin: {
+      userKey: 'rfof-network';
+      displayName: '@RFOF-NETWORK';
+      entityType: 'admin-agent';
+      dualUserRole: 'user-agent';
+      walletAddress: string;
+      agentDomain: string;
+    };
+    systemAgent: {
+      displayName: 'aAgent (System)';
+      entityType: 'system-agent';
+      walletAddress: string;
+      agentDomain: string;
+      extensionId: string;
+    };
+    userRegistry: {
+      displayName: 'User-Agent Registry';
+      entityType: 'user-agent';
+      walletAddress: string;
+      agentDomain: string;
+    };
+  };
+  channels: readonly ['serverfull', 'serverless', 'github-pages', 'browser-mirror'];
+}
+
+export function buildDeterministicMultiLinkTopology(
+  rawNetwork: ChainNetworkId = 'mainnet'
+): DeterministicMultiLinkTopology {
+  const network = normalizeChainNetwork(rawNetwork);
+  const netMeta = CHAIN_NETWORKS[network];
+  return {
+    network,
+    chainId: netMeta.chainId,
+    adminIsUser: true,
+    entities: {
+      admin: {
+        userKey: 'rfof-network',
+        displayName: '@RFOF-NETWORK',
+        entityType: 'admin-agent',
+        dualUserRole: 'user-agent',
+        walletAddress: netMeta.adminWallet,
+        agentDomain: netMeta.adminDomain,
+      },
+      systemAgent: {
+        displayName: 'aAgent (System)',
+        entityType: 'system-agent',
+        walletAddress: netMeta.systemWallet,
+        agentDomain: netMeta.systemDomain,
+        extensionId: `ext.wallet.${netMeta.systemDomain}`,
+      },
+      userRegistry: {
+        displayName: 'User-Agent Registry',
+        entityType: 'user-agent',
+        walletAddress:
+          network === 'testnet'
+            ? 'ct1test000user0000registry0000node'
+            : 'ct1pqc0000user0000registry0000node',
+        agentDomain:
+          network === 'testnet' ? 'user-registry.test.ai.agent' : 'user-registry.ai.agent',
+      },
+    },
+    channels: ['serverfull', 'serverless', 'github-pages', 'browser-mirror'],
+  };
+}
+
+/**
+ * Generates exact bit-identical Foundation Blocks #0..#5 across BOTH Serverfull/Serverless Cloud
+ * and Browser/GitHub-Pages Mirror, uniting Admin (@RFOF-NETWORK as Admin & User), System-Agent (aAgent),
+ * and User-Agents in a single deterministic genesis chain.
+ */
+export async function buildCanonicalFoundationBlocks(
+  rawNetwork: ChainNetworkId = 'mainnet'
+): Promise<ChainBlock[]> {
+  const network = normalizeChainNetwork(rawNetwork);
+  const netMeta = CHAIN_NETWORKS[network];
+  const topology = buildDeterministicMultiLinkTopology(network);
+
+  const genesis = await buildPqcChainBlock({
+    index: 0,
+    network,
+    prevHash: '0'.repeat(128),
+    pqcStrategy: 'hybrid-ml-dsa-87',
+    actionType: 'GENESIS',
+    actorDisplayName: '@RFOF-NETWORK',
+    walletAddress: netMeta.adminWallet,
+    entityType: 'admin-agent',
+    agentDomain: netMeta.adminDomain,
+    payload: {
+      chainId: netMeta.chainId,
+      network,
+      governance: `CodeTrace & Agent Center Store ${netMeta.label} PQC Ledger`,
+    },
+    summary:
+      network === 'testnet'
+        ? 'Testnet Block #0 · Sandbox Genesis der CodeTrace PQC-Testumgebung'
+        : 'Block #0 · Genesis & Governance der CodeTrace PQC-Blockchain',
+    timestamp: '2026-01-01T00:00:00.000Z',
+  });
+
+  const foundationSpecs: Array<{
+    pqcStrategy: PqcStrategyId;
+    actionType: ChainActionType;
+    actorDisplayName: string;
+    walletAddress: string;
+    entityType: AgentEntityType;
+    agentDomain: string;
+    summary: string;
+    timestamp: string;
+    payload: Record<string, unknown>;
+  }> = [
+    {
+      pqcStrategy: 'hybrid-ml-dsa-87',
+      actionType: 'WALLET_EXT_SYNC',
+      actorDisplayName: 'aAgent (System)',
+      walletAddress: netMeta.systemWallet,
+      entityType: 'system-agent',
+      agentDomain: netMeta.systemDomain,
+      summary:
+        network === 'testnet'
+          ? `Testnet Block #1 · Sandbox System-Wallet (ext.wallet.${netMeta.systemDomain}) gebunden`
+          : 'Block #1 · System-Wallet als Agent-Erweiterung (ext.wallet.aagent.ai.agent) gebunden',
+      timestamp: '2026-01-01T00:01:00.000Z',
+      payload: { extension: topology.entities.systemAgent.extensionId, parent: 'aAgent', network },
+    },
+    {
+      pqcStrategy: 'lattice-kyber-seal',
+      actionType: 'IDENTITY_LINKED',
+      actorDisplayName: '@RFOF-NETWORK',
+      walletAddress: netMeta.adminWallet,
+      entityType: 'admin-agent',
+      agentDomain: netMeta.adminDomain,
+      summary:
+        network === 'testnet'
+          ? 'Testnet Block #2 · .test.ai.agent Sandbox-Registry & Faucet-Identitäten initialisiert'
+          : 'Block #2 · .ai.agent Domain-Registry & gleichwertige Dual-Konten verankert',
+      timestamp: '2026-01-01T00:02:00.000Z',
+      payload: {
+        tld: netMeta.domainSuffix,
+        equivalence: ['username+password', 'wallet+phrase'],
+        network,
+      },
+    },
+    {
+      pqcStrategy: 'hybrid-ml-dsa-87',
+      actionType: 'STORE_DEPLOY',
+      actorDisplayName: 'aAgent (System)',
+      walletAddress: netMeta.systemWallet,
+      entityType: 'system-agent',
+      agentDomain: netMeta.systemDomain,
+      summary:
+        network === 'testnet'
+          ? 'Testnet Block #3 · Sandbox Store-Dry-Runs & Full/Less Dual-Cloud-Endpunkte bereit'
+          : 'Block #3 · Agent Center Store & Full/Less Dual-Cloud-aApps initialisiert',
+      timestamp: '2026-01-01T00:03:00.000Z',
+      payload: { cloudGuarantee: 'serverfull+serverless', storeApps: 4, network },
+    },
+    {
+      pqcStrategy: 'slh-dsa-sha512',
+      actionType: 'SETTINGS_ANCHOR',
+      actorDisplayName: 'aAgent (System)',
+      walletAddress: netMeta.systemWallet,
+      entityType: 'system-agent',
+      agentDomain: netMeta.systemDomain,
+      summary:
+        network === 'testnet'
+          ? 'Testnet Block #4 · Experimentelle PQC-Suiten & Sandbox-Tresor-Prüfung aktiv'
+          : 'Block #4 · Post-Quantum-Strategien & AES-256-GCM Tresor kalibriert',
+      timestamp: '2026-01-01T00:04:00.000Z',
+      payload: { suites: ['hybrid-ml-dsa-87', 'slh-dsa-sha512', 'lattice-kyber-seal'], network },
+    },
+    {
+      pqcStrategy: 'hybrid-ml-dsa-87',
+      actionType: 'CODETRACE_AUDIT',
+      actorDisplayName: 'User-Agent Registry',
+      walletAddress: topology.entities.userRegistry.walletAddress,
+      entityType: 'user-agent',
+      agentDomain: topology.entities.userRegistry.agentDomain,
+      summary:
+        network === 'testnet'
+          ? 'Testnet Block #5 · Isolierte Sandbox-Testkette (Admin / System / User) betriebsbereit'
+          : 'Block #5 · Drei-Entitäten-Konsens (Admin Agent / System Agent / User Agent) aktiv',
+      timestamp: '2026-01-01T00:05:00.000Z',
+      payload: { entities: ['admin-agent', 'system-agent', 'user-agent'], network },
+    },
+  ];
+
+  const blocks: ChainBlock[] = [genesis];
+  for (const spec of foundationSpecs) {
+    const prev = blocks[blocks.length - 1];
+    const blk = await buildPqcChainBlock({
+      index: prev.index + 1,
+      network,
+      prevHash: prev.blockHash,
+      pqcStrategy: spec.pqcStrategy,
+      actionType: spec.actionType,
+      actorDisplayName: spec.actorDisplayName,
+      walletAddress: spec.walletAddress,
+      entityType: spec.entityType,
+      agentDomain: spec.agentDomain,
+      payload: spec.payload,
+      summary: spec.summary,
+      timestamp: spec.timestamp,
+    });
+    blocks.push(blk);
+  }
+  return blocks;
+}
+
+

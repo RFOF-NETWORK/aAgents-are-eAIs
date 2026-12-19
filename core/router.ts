@@ -8,6 +8,7 @@ import { runPlagiarismScan, verifyGithubToken } from '../server/scanner.ts';
 import { searchTargetsLive } from '../server/targetResolver.ts';
 import { CANONICAL_SITE_MODULES } from '../shared/aAppRegistry.ts';
 import {
+  buildDeterministicMultiLinkTopology,
   normalizeChainNetwork,
   PQC_STRATEGIES,
   SYSTEM_AGENT_DOMAIN,
@@ -45,6 +46,7 @@ import {
   linkAccountIdentity,
   loginUserAccount,
   loginWalletAccount,
+  reconcileLocalMirrorSync,
   registerUserAccount,
   registerWalletAccount,
   removeAgentFromStore,
@@ -2197,6 +2199,87 @@ export async function handleApiRequest(
       return jsonResponse(
         { error: errorObj?.message || 'Fehler bei der Agent-Rückfrage.' },
         errorObj?.statusCode || 500,
+        baseHeaders
+      );
+    }
+  }
+
+  if (request.method === 'GET' && pathname === '/api/chain/topology') {
+    const requestedNetwork = normalizeChainNetwork(url.searchParams.get('network'));
+    const topology = buildDeterministicMultiLinkTopology(requestedNetwork);
+    return jsonResponse({ topology, runtime: context.runtime }, 200, baseHeaders);
+  }
+
+  if (request.method === 'POST' && pathname === '/api/sync/reconcile') {
+    try {
+      const body = (await request.json().catch(() => ({}))) as {
+        network?: unknown;
+        sourceOrigin?: unknown;
+        pendingBlocks?: unknown;
+      };
+      const verified = await verifyAuthBearerToken(
+        extractAuthBearerToken(request),
+        context.runtimeEnv
+      );
+      const pendingRaw = Array.isArray(body.pendingBlocks) ? body.pendingBlocks : [];
+      const sanitizedPending = pendingRaw
+        .filter((b): b is Record<string, unknown> => Boolean(b && typeof b === 'object'))
+        .slice(0, 12)
+        .map((b) => ({
+          actionType:
+            typeof b.actionType === 'string' ? (b.actionType as ChainActionType) : undefined,
+          actorDisplayName:
+            verified.valid && verified.user
+              ? verified.user.displayName
+              : typeof b.actorDisplayName === 'string'
+              ? b.actorDisplayName
+              : undefined,
+          walletAddress:
+            verified.valid && verified.user?.walletAddress
+              ? verified.user.walletAddress
+              : typeof b.walletAddress === 'string'
+              ? b.walletAddress
+              : undefined,
+          entityType:
+            verified.valid && verified.user?.isRfofNetwork
+              ? ('admin-agent' as const)
+              : typeof b.entityType === 'string' &&
+                (b.entityType === 'admin-agent' ||
+                  b.entityType === 'system-agent' ||
+                  b.entityType === 'user-agent')
+              ? (b.entityType as AgentEntityType)
+              : ('user-agent' as const),
+          agentDomain:
+            verified.valid && verified.user?.agentDomain
+              ? verified.user.agentDomain
+              : typeof b.agentDomain === 'string'
+              ? b.agentDomain
+              : undefined,
+          pqcStrategy:
+            typeof b.pqcStrategy === 'string' && PQC_STRATEGIES[b.pqcStrategy as PqcStrategyId]
+              ? (b.pqcStrategy as PqcStrategyId)
+              : undefined,
+          summary: typeof b.summary === 'string' ? b.summary : undefined,
+          payload: b.payload,
+        }));
+
+      const res = await reconcileLocalMirrorSync(
+        {
+          network: normalizeChainNetwork(
+            typeof body.network === 'string' ? body.network : 'mainnet'
+          ),
+          sourceOrigin:
+            typeof body.sourceOrigin === 'string' ? body.sourceOrigin.slice(0, 120) : undefined,
+          pendingBlocks: sanitizedPending,
+        },
+        context.runtimeEnv
+      );
+      return jsonResponse({ ...res, runtime: context.runtime }, 200, baseHeaders);
+    } catch (err) {
+      const errorObj = err as { statusCode?: number; message?: string };
+      return jsonResponse(
+        { error: errorObj?.message || 'Lokale Mirror-Synchronisation fehlgeschlagen.' },
+        errorObj?.statusCode || 400,
         baseHeaders
       );
     }
