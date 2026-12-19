@@ -34,6 +34,24 @@ import type {
   TargetSearchHit,
   UserWorkspaceData,
 } from '../types/scanner';
+import {
+  mirrorAnchorBlock,
+  mirrorDeployStoreAgent,
+  mirrorFetchAuthMe,
+  mirrorGetChainLedger,
+  mirrorGetDocsLedger,
+  mirrorGetEcosystemStats,
+  mirrorGetEvolutionState,
+  mirrorGetGovernanceCatalog,
+  mirrorGetStoreAgents,
+  mirrorGetVault,
+  mirrorGetWorkspace,
+  mirrorLoginAccount,
+  mirrorLoginWallet,
+  mirrorRegisterAccount,
+  mirrorRegisterWallet,
+  mirrorSaveWorkspace,
+} from './localMirror';
 
 export type BackendPreference = 'auto' | 'serverfull' | 'serverless' | 'offline';
 export type RuntimeTarget = 'serverfull' | 'serverless' | 'offline';
@@ -300,11 +318,50 @@ export async function fetchWithDualFailover(
     : new Error('Kein Online-Backend erreichbar.');
 }
 
+function serverError(
+  message: string,
+  statusCode?: number,
+  code?: string
+): Error & { isServerHttpError: true; statusCode?: number; code?: string } {
+  return Object.assign(new Error(message), {
+    isServerHttpError: true as const,
+    statusCode,
+    code,
+  });
+}
+
+function isMirrorToken(token?: string): boolean {
+  return Boolean(token && token.startsWith('ct_mirror_'));
+}
+
+async function withMirrorFallback<R, M = R>(
+  config: DualBackendConfig,
+  remoteCall: () => Promise<R>,
+  mirrorCall: () => Promise<M> | M
+): Promise<R | M> {
+  if (
+    config.preference === 'offline' ||
+    (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+    isMirrorToken(config.authToken)
+  ) {
+    return await mirrorCall();
+  }
+  try {
+    return await remoteCall();
+  } catch (err) {
+    const e = err as { isServerHttpError?: boolean };
+    if (e?.isServerHttpError) {
+      throw err;
+    }
+    return await mirrorCall();
+  }
+}
+
 export async function initOrSyncSession(
   config: DualBackendConfig,
   options?: { forceNew?: boolean }
 ): Promise<SessionInitResult> {
-  if (config.preference === 'offline' || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+  if (config.preference === 'offline' || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
     return {
       sessionId: options?.forceNew ? crypto.randomUUID() : config.sessionId || crypto.randomUUID(),
       sessionToken: options?.forceNew ? '' : config.sessionToken,
@@ -354,13 +411,13 @@ export async function initOrSyncSession(
       runtime,
       storeMode: data.storeMode || 'signed-memory',
     };
-  } catch (err) {
-    // Graceful fallback for initial boot on static mirrors or transient disconnects
+  } catch {
+    // Graceful fallback for static mirrors or transient disconnects
     return {
       sessionId: effectiveConfig.sessionId || crypto.randomUUID(),
       sessionToken: effectiveConfig.sessionToken || '',
-      runtime: 'serverfull',
-      storeMode: 'signed-memory',
+      runtime: 'offline',
+      storeMode: 'browser-mirror',
     };
   }
 }
@@ -395,22 +452,34 @@ export async function fetchEcosystemStats(
   config: DualBackendConfig,
   network: ChainNetworkId = 'mainnet'
 ): Promise<{ stats: EcosystemPublicStats; runtime: RuntimeTarget }> {
-  const { response, runtime } = await fetchWithDualFailover(
-    `/api/ecosystem/stats?network=${encodeURIComponent(network)}`,
-    {
-      method: 'GET',
-      headers: buildAuthHeaders(config, false),
+  return withMirrorFallback(
+    config,
+    async () => {
+      const { response, runtime } = await fetchWithDualFailover(
+        `/api/ecosystem/stats?network=${encodeURIComponent(network)}`,
+        {
+          method: 'GET',
+          headers: buildAuthHeaders(config, false),
+        },
+        config
+      );
+      const data = (await parseJsonSafe(response)) as {
+        stats?: EcosystemPublicStats;
+        error?: string;
+      };
+      if (!response.ok || !data.stats) {
+        throw serverError(
+          data.error || `Ökosystem-Statistik konnte nicht geladen werden (${response.status}).`,
+          response.status
+        );
+      }
+      return { stats: data.stats, runtime };
     },
-    config
+    async () => ({
+      stats: await mirrorGetEcosystemStats(network),
+      runtime: 'offline',
+    })
   );
-  const data = (await parseJsonSafe(response)) as {
-    stats?: EcosystemPublicStats;
-    error?: string;
-  };
-  if (!response.ok || !data.stats) {
-    throw new Error(data.error || `Ökosystem-Statistik konnte nicht geladen werden (${response.status}).`);
-  }
-  return { stats: data.stats, runtime };
 }
 
 export async function registerAccount(
@@ -425,37 +494,46 @@ export async function registerAccount(
   recoveryPhrase?: string;
   runtime: RuntimeTarget;
 }> {
-  const { response, runtime } = await fetchWithDualFailover(
-    '/api/auth/register',
-    {
-      method: 'POST',
-      headers: buildAuthHeaders(config, true),
-      body: JSON.stringify({
-        username,
-        password,
-        createSystemWallet: Boolean(options?.createSystemWallet),
-        pqcStrategy: options?.pqcStrategy,
-      }),
+  return withMirrorFallback(
+    config,
+    async () => {
+      const { response, runtime } = await fetchWithDualFailover(
+        '/api/auth/register',
+        {
+          method: 'POST',
+          headers: buildAuthHeaders(config, true),
+          body: JSON.stringify({
+            username,
+            password,
+            createSystemWallet: Boolean(options?.createSystemWallet),
+            pqcStrategy: options?.pqcStrategy,
+          }),
+        },
+        config
+      );
+      const data = (await parseJsonSafe(response)) as {
+        user?: AuthUser;
+        authToken?: string;
+        walletAddress?: string;
+        recoveryPhrase?: string;
+        error?: string;
+      };
+      if (!response.ok || !data.user || !data.authToken) {
+        throw serverError(data.error || 'Registrierung fehlgeschlagen.', response.status);
+      }
+      return {
+        user: data.user,
+        authToken: data.authToken,
+        walletAddress: data.walletAddress,
+        recoveryPhrase: data.recoveryPhrase,
+        runtime,
+      };
     },
-    config
+    async () => {
+      const res = await mirrorRegisterAccount(username, password, options);
+      return { ...res, runtime: 'offline' };
+    }
   );
-  const data = (await parseJsonSafe(response)) as {
-    user?: AuthUser;
-    authToken?: string;
-    walletAddress?: string;
-    recoveryPhrase?: string;
-    error?: string;
-  };
-  if (!response.ok || !data.user || !data.authToken) {
-    throw new Error(data.error || 'Registrierung fehlgeschlagen.');
-  }
-  return {
-    user: data.user,
-    authToken: data.authToken,
-    walletAddress: data.walletAddress,
-    recoveryPhrase: data.recoveryPhrase,
-    runtime,
-  };
 }
 
 export async function registerWithWallet(
@@ -473,32 +551,41 @@ export async function registerWithWallet(
   recoveryPhrase: string;
   runtime: RuntimeTarget;
 }> {
-  const { response, runtime } = await fetchWithDualFailover(
-    '/api/auth/wallet/register',
-    {
-      method: 'POST',
-      headers: buildAuthHeaders(config, true),
-      body: JSON.stringify(params),
+  return withMirrorFallback(
+    config,
+    async () => {
+      const { response, runtime } = await fetchWithDualFailover(
+        '/api/auth/wallet/register',
+        {
+          method: 'POST',
+          headers: buildAuthHeaders(config, true),
+          body: JSON.stringify(params),
+        },
+        config
+      );
+      const data = (await parseJsonSafe(response)) as {
+        user?: AuthUser;
+        authToken?: string;
+        walletAddress?: string;
+        recoveryPhrase?: string;
+        error?: string;
+      };
+      if (!response.ok || !data.user || !data.authToken || !data.walletAddress || !data.recoveryPhrase) {
+        throw serverError(data.error || 'Wallet-Registrierung fehlgeschlagen.', response.status);
+      }
+      return {
+        user: data.user,
+        authToken: data.authToken,
+        walletAddress: data.walletAddress,
+        recoveryPhrase: data.recoveryPhrase,
+        runtime,
+      };
     },
-    config
+    async () => {
+      const res = await mirrorRegisterWallet(params);
+      return { ...res, runtime: 'offline' };
+    }
   );
-  const data = (await parseJsonSafe(response)) as {
-    user?: AuthUser;
-    authToken?: string;
-    walletAddress?: string;
-    recoveryPhrase?: string;
-    error?: string;
-  };
-  if (!response.ok || !data.user || !data.authToken || !data.walletAddress || !data.recoveryPhrase) {
-    throw new Error(data.error || 'Wallet-Registrierung fehlgeschlagen.');
-  }
-  return {
-    user: data.user,
-    authToken: data.authToken,
-    walletAddress: data.walletAddress,
-    recoveryPhrase: data.recoveryPhrase,
-    runtime,
-  };
 }
 
 export async function loginWithWallet(
@@ -506,24 +593,33 @@ export async function loginWithWallet(
   phrase: string,
   config: DualBackendConfig
 ): Promise<{ user: AuthUser; authToken: string; runtime: RuntimeTarget }> {
-  const { response, runtime } = await fetchWithDualFailover(
-    '/api/auth/wallet/login',
-    {
-      method: 'POST',
-      headers: buildAuthHeaders(config, true),
-      body: JSON.stringify({ walletAddress, phrase }),
+  return withMirrorFallback(
+    config,
+    async () => {
+      const { response, runtime } = await fetchWithDualFailover(
+        '/api/auth/wallet/login',
+        {
+          method: 'POST',
+          headers: buildAuthHeaders(config, true),
+          body: JSON.stringify({ walletAddress, phrase }),
+        },
+        config
+      );
+      const data = (await parseJsonSafe(response)) as {
+        user?: AuthUser;
+        authToken?: string;
+        error?: string;
+      };
+      if (!response.ok || !data.user || !data.authToken) {
+        throw serverError(data.error || 'Wallet-Anmeldung fehlgeschlagen.', response.status);
+      }
+      return { user: data.user, authToken: data.authToken, runtime };
     },
-    config
+    async () => {
+      const res = await mirrorLoginWallet(walletAddress, phrase);
+      return { ...res, runtime: 'offline' };
+    }
   );
-  const data = (await parseJsonSafe(response)) as {
-    user?: AuthUser;
-    authToken?: string;
-    error?: string;
-  };
-  if (!response.ok || !data.user || !data.authToken) {
-    throw new Error(data.error || 'Wallet-Anmeldung fehlgeschlagen.');
-  }
-  return { user: data.user, authToken: data.authToken, runtime };
 }
 
 export async function linkAccountCredentials(
@@ -568,19 +664,28 @@ export async function linkAccountCredentials(
 export async function fetchUserVault(
   config: DualBackendConfig
 ): Promise<{ vault: AccountVaultInfo; runtime: RuntimeTarget }> {
-  const { response, runtime } = await fetchWithDualFailover(
-    '/api/user/vault',
-    {
-      method: 'GET',
-      headers: buildAuthHeaders(config, false),
+  return withMirrorFallback(
+    config,
+    async () => {
+      const { response, runtime } = await fetchWithDualFailover(
+        '/api/user/vault',
+        {
+          method: 'GET',
+          headers: buildAuthHeaders(config, false),
+        },
+        config
+      );
+      const data = (await parseJsonSafe(response)) as { vault?: AccountVaultInfo; error?: string };
+      if (!response.ok || !data.vault) {
+        throw serverError(data.error || 'Account-Tresor konnte nicht geladen werden.', response.status);
+      }
+      return { vault: data.vault, runtime };
     },
-    config
+    async () => {
+      const me = await mirrorFetchAuthMe(config.authToken);
+      return { vault: mirrorGetVault(me.user), runtime: 'offline' };
+    }
   );
-  const data = (await parseJsonSafe(response)) as { vault?: AccountVaultInfo; error?: string };
-  if (!response.ok || !data.vault) {
-    throw new Error(data.error || 'Account-Tresor konnte nicht geladen werden.');
-  }
-  return { vault: data.vault, runtime };
 }
 
 export async function setupRecoveryAccountRemote(
@@ -775,19 +880,31 @@ export async function fetchBlockchainLedger(
   config: DualBackendConfig,
   network: ChainNetworkId = 'mainnet'
 ): Promise<ChainLedgerStatus & { runtime: RuntimeTarget }> {
-  const { response, runtime } = await fetchWithDualFailover(
-    `/api/chain?network=${encodeURIComponent(network)}`,
-    {
-      method: 'GET',
-      headers: buildAuthHeaders(config, false),
+  return withMirrorFallback(
+    config,
+    async () => {
+      const { response, runtime } = await fetchWithDualFailover(
+        `/api/chain?network=${encodeURIComponent(network)}`,
+        {
+          method: 'GET',
+          headers: buildAuthHeaders(config, false),
+        },
+        config
+      );
+      const data = (await parseJsonSafe(response)) as ChainLedgerStatus & { error?: string };
+      if (!response.ok || !Array.isArray(data.blocks)) {
+        throw serverError(
+          data.error || 'CodeTrace-Blockchain konnte nicht geladen werden.',
+          response.status
+        );
+      }
+      return { ...data, runtime };
     },
-    config
+    async () => {
+      const ledger = await mirrorGetChainLedger(network);
+      return { ...ledger, runtime: 'offline' };
+    }
   );
-  const data = (await parseJsonSafe(response)) as ChainLedgerStatus & { error?: string };
-  if (!response.ok || !Array.isArray(data.blocks)) {
-    throw new Error(data.error || 'CodeTrace-Blockchain konnte nicht geladen werden.');
-  }
-  return { ...data, runtime };
 }
 
 export async function updatePqcStrategyRemote(
@@ -825,24 +942,38 @@ export async function anchorBlockchainBlock(
   },
   config: DualBackendConfig
 ): Promise<{ block: ChainBlock; chain: ChainLedgerStatus; runtime: RuntimeTarget }> {
-  const { response, runtime } = await fetchWithDualFailover(
-    '/api/chain/anchor',
-    {
-      method: 'POST',
-      headers: buildAuthHeaders(config, true),
-      body: JSON.stringify(params),
+  return withMirrorFallback(
+    config,
+    async () => {
+      const { response, runtime } = await fetchWithDualFailover(
+        '/api/chain/anchor',
+        {
+          method: 'POST',
+          headers: buildAuthHeaders(config, true),
+          body: JSON.stringify(params),
+        },
+        config
+      );
+      const data = (await parseJsonSafe(response)) as {
+        block?: ChainBlock;
+        chain?: ChainLedgerStatus;
+        error?: string;
+      };
+      if (!response.ok || !data.block || !data.chain) {
+        throw serverError(data.error || 'Block konnte nicht verankert werden.', response.status);
+      }
+      return { block: data.block, chain: data.chain, runtime };
     },
-    config
+    async () => {
+      const me = await mirrorFetchAuthMe(config.authToken).catch(() => ({ user: undefined }));
+      const res = await mirrorAnchorBlock({
+        ...params,
+        actorDisplayName: me.user?.displayName,
+        walletAddress: me.user?.walletAddress,
+      });
+      return { ...res, runtime: 'offline' };
+    }
   );
-  const data = (await parseJsonSafe(response)) as {
-    block?: ChainBlock;
-    chain?: ChainLedgerStatus;
-    error?: string;
-  };
-  if (!response.ok || !data.block || !data.chain) {
-    throw new Error(data.error || 'Block konnte nicht verankert werden.');
-  }
-  return { block: data.block, chain: data.chain, runtime };
 }
 
 export async function triggerTestnetFaucet(
@@ -883,52 +1014,77 @@ export async function runAAgentGeneralChatRemote(
   blockHeight: number;
   runtime: RuntimeTarget;
 }> {
-  const { response, runtime } = await fetchWithDualFailover(
-    '/api/aagent/chat',
-    {
-      method: 'POST',
-      headers: buildAuthHeaders(config, true),
-      body: JSON.stringify(params),
+  return withMirrorFallback(
+    config,
+    async () => {
+      const { response, runtime } = await fetchWithDualFailover(
+        '/api/aagent/chat',
+        {
+          method: 'POST',
+          headers: buildAuthHeaders(config, true),
+          body: JSON.stringify(params),
+        },
+        config
+      );
+      const data = (await parseJsonSafe(response)) as {
+        answer?: string;
+        usedGemini?: boolean;
+        entityType?: string;
+        actorDomain?: string;
+        blockHeight?: number;
+        error?: string;
+      };
+      if (!response.ok || !data.answer) {
+        throw serverError(
+          data.error || 'aAgent Chat-Antwort konnte nicht geladen werden.',
+          response.status
+        );
+      }
+      return {
+        answer: data.answer,
+        usedGemini: Boolean(data.usedGemini),
+        entityType: data.entityType || 'system-agent',
+        actorDomain: data.actorDomain || 'aagent.system.ai.agent',
+        blockHeight: data.blockHeight ?? 6,
+        runtime,
+      };
     },
-    config
+    () => ({
+      answer: `aAgent Browser-Mirror (${params.focusMode}): Deine Anfrage "${params.message.slice(0, 120)}" wurde lokal im verknüpften Workspace verarbeitet. Sobald das Cloud-Backend veröffentlicht oder unter ?api=... erreichbar ist, synchronisieren sich alle Aktionen automatisch.`,
+      usedGemini: false,
+      entityType: 'system-agent',
+      actorDomain: 'aagent.system.ai.agent',
+      blockHeight: 6,
+      runtime: 'offline',
+    })
   );
-  const data = (await parseJsonSafe(response)) as {
-    answer?: string;
-    usedGemini?: boolean;
-    entityType?: string;
-    actorDomain?: string;
-    blockHeight?: number;
-    error?: string;
-  };
-  if (!response.ok || !data.answer) {
-    throw new Error(data.error || 'aAgent Chat-Antwort konnte nicht geladen werden.');
-  }
-  return {
-    answer: data.answer,
-    usedGemini: Boolean(data.usedGemini),
-    entityType: data.entityType || 'system-agent',
-    actorDomain: data.actorDomain || 'aagent.system.ai.agent',
-    blockHeight: data.blockHeight ?? 6,
-    runtime,
-  };
 }
 
 export async function fetchDocsLedger(
   config: DualBackendConfig
 ): Promise<{ docs: DocsLedgerState; runtime: RuntimeTarget }> {
-  const { response, runtime } = await fetchWithDualFailover(
-    '/api/docs/ledger',
-    {
-      method: 'GET',
-      headers: buildAuthHeaders(config, false),
+  return withMirrorFallback(
+    config,
+    async () => {
+      const { response, runtime } = await fetchWithDualFailover(
+        '/api/docs/ledger',
+        {
+          method: 'GET',
+          headers: buildAuthHeaders(config, false),
+        },
+        config
+      );
+      const data = (await parseJsonSafe(response)) as { docs?: DocsLedgerState; error?: string };
+      if (!response.ok || !data.docs) {
+        throw serverError(
+          data.error || 'Dokumentations-Ledger konnte nicht geladen werden.',
+          response.status
+        );
+      }
+      return { docs: data.docs, runtime };
     },
-    config
+    () => ({ docs: mirrorGetDocsLedger(), runtime: 'offline' })
   );
-  const data = (await parseJsonSafe(response)) as { docs?: DocsLedgerState; error?: string };
-  if (!response.ok || !data.docs) {
-    throw new Error(data.error || 'Dokumentations-Ledger konnte nicht geladen werden.');
-  }
-  return { docs: data.docs, runtime };
 }
 
 export async function expandDocsLedgerRemote(
@@ -958,22 +1114,31 @@ export async function expandDocsLedgerRemote(
 export async function fetchGovernanceCatalog(
   config: DualBackendConfig
 ): Promise<{ catalog: GovernanceCatalogState; runtime: RuntimeTarget }> {
-  const { response, runtime } = await fetchWithDualFailover(
-    '/api/community/governance',
-    {
-      method: 'GET',
-      headers: buildAuthHeaders(config, false),
+  return withMirrorFallback(
+    config,
+    async () => {
+      const { response, runtime } = await fetchWithDualFailover(
+        '/api/community/governance',
+        {
+          method: 'GET',
+          headers: buildAuthHeaders(config, false),
+        },
+        config
+      );
+      const data = (await parseJsonSafe(response)) as {
+        catalog?: GovernanceCatalogState;
+        error?: string;
+      };
+      if (!response.ok || !data.catalog) {
+        throw serverError(
+          data.error || 'Governance-Katalog konnte nicht geladen werden.',
+          response.status
+        );
+      }
+      return { catalog: data.catalog, runtime };
     },
-    config
+    () => ({ catalog: mirrorGetGovernanceCatalog(), runtime: 'offline' })
   );
-  const data = (await parseJsonSafe(response)) as {
-    catalog?: GovernanceCatalogState;
-    error?: string;
-  };
-  if (!response.ok || !data.catalog) {
-    throw new Error(data.error || 'Governance-Katalog konnte nicht geladen werden.');
-  }
-  return { catalog: data.catalog, runtime };
 }
 
 export async function createButtonSiteOrProposalRemote(
@@ -1111,22 +1276,31 @@ export async function decideProposalAsAdminRemote(
 export async function fetchSystemEvolutionState(
   config: DualBackendConfig
 ): Promise<{ evolution: SystemEvolutionState; runtime: RuntimeTarget }> {
-  const { response, runtime } = await fetchWithDualFailover(
-    '/api/system/evolution',
-    {
-      method: 'GET',
-      headers: buildAuthHeaders(config, false),
+  return withMirrorFallback(
+    config,
+    async () => {
+      const { response, runtime } = await fetchWithDualFailover(
+        '/api/system/evolution',
+        {
+          method: 'GET',
+          headers: buildAuthHeaders(config, false),
+        },
+        config
+      );
+      const data = (await parseJsonSafe(response)) as {
+        evolution?: SystemEvolutionState;
+        error?: string;
+      };
+      if (!response.ok || !data.evolution) {
+        throw serverError(
+          data.error || 'System-Evolutions-Ledger konnte nicht geladen werden.',
+          response.status
+        );
+      }
+      return { evolution: data.evolution, runtime };
     },
-    config
+    () => ({ evolution: mirrorGetEvolutionState(), runtime: 'offline' })
   );
-  const data = (await parseJsonSafe(response)) as {
-    evolution?: SystemEvolutionState;
-    error?: string;
-  };
-  if (!response.ok || !data.evolution) {
-    throw new Error(data.error || 'System-Evolutions-Ledger konnte nicht geladen werden.');
-  }
-  return { evolution: data.evolution, runtime };
 }
 
 export async function triggerSystemEvolutionCycleRemote(
@@ -1192,28 +1366,37 @@ export async function loginAccount(
   password: string,
   config: DualBackendConfig
 ): Promise<{ user: AuthUser; authToken: string; runtime: RuntimeTarget }> {
-  const { response, runtime } = await fetchWithDualFailover(
-    '/api/auth/login',
-    {
-      method: 'POST',
-      headers: buildAuthHeaders(config, true),
-      body: JSON.stringify({ username, password }),
+  return withMirrorFallback(
+    config,
+    async () => {
+      const { response, runtime } = await fetchWithDualFailover(
+        '/api/auth/login',
+        {
+          method: 'POST',
+          headers: buildAuthHeaders(config, true),
+          body: JSON.stringify({ username, password }),
+        },
+        config
+      );
+      const data = (await parseJsonSafe(response)) as {
+        user?: AuthUser;
+        authToken?: string;
+        error?: string;
+      };
+      if (!response.ok || !data.user || !data.authToken) {
+        throw serverError(data.error || 'Anmeldung fehlgeschlagen.', response.status);
+      }
+      return { user: data.user, authToken: data.authToken, runtime };
     },
-    config
+    async () => {
+      const res = await mirrorLoginAccount(username, password);
+      return { ...res, runtime: 'offline' };
+    }
   );
-  const data = (await parseJsonSafe(response)) as {
-    user?: AuthUser;
-    authToken?: string;
-    error?: string;
-  };
-  if (!response.ok || !data.user || !data.authToken) {
-    throw new Error(data.error || 'Anmeldung fehlgeschlagen.');
-  }
-  return { user: data.user, authToken: data.authToken, runtime };
 }
 
 export async function logoutAccount(config: DualBackendConfig): Promise<void> {
-  if (!config.authToken) return;
+  if (!config.authToken || isMirrorToken(config.authToken)) return;
   try {
     await fetchWithDualFailover(
       '/api/auth/logout',
@@ -1231,118 +1414,171 @@ export async function logoutAccount(config: DualBackendConfig): Promise<void> {
 export async function fetchAuthMe(
   config: DualBackendConfig
 ): Promise<{ user: AuthUser; runtime: RuntimeTarget; authStoreMode?: string }> {
-  const { response, runtime } = await fetchWithDualFailover(
-    '/api/auth/me',
-    {
-      method: 'GET',
-      headers: buildAuthHeaders(config, false),
+  return withMirrorFallback(
+    config,
+    async () => {
+      const { response, runtime } = await fetchWithDualFailover(
+        '/api/auth/me',
+        {
+          method: 'GET',
+          headers: buildAuthHeaders(config, false),
+        },
+        config
+      );
+      const data = (await parseJsonSafe(response).catch(() => ({}))) as {
+        user?: AuthUser;
+        authStoreMode?: string;
+        code?: string;
+        error?: string;
+      };
+      if (!response.ok || !data.user) {
+        throw serverError(data.error || 'Sitzung nicht autorisiert.', response.status, data.code);
+      }
+      return { user: data.user, runtime, authStoreMode: data.authStoreMode };
     },
-    config
+    async () => {
+      const res = await mirrorFetchAuthMe(config.authToken);
+      return { user: res.user, runtime: 'offline', authStoreMode: 'browser-mirror' };
+    }
   );
-  const data = (await parseJsonSafe(response).catch(() => ({}))) as {
-    user?: AuthUser;
-    authStoreMode?: string;
-    code?: string;
-    error?: string;
-  };
-  if (!response.ok || !data.user) {
-    const err = new Error(data.error || 'Sitzung nicht autorisiert.') as Error & {
-      statusCode?: number;
-      code?: string;
-    };
-    err.statusCode = response.status;
-    err.code = data.code;
-    throw err;
-  }
-  return { user: data.user, runtime, authStoreMode: data.authStoreMode };
 }
 
 export async function fetchUserWorkspace(
   config: DualBackendConfig
 ): Promise<{ workspace: UserWorkspaceData; runtime: RuntimeTarget }> {
-  const { response, runtime } = await fetchWithDualFailover(
-    '/api/user/workspace',
-    {
-      method: 'GET',
-      headers: buildAuthHeaders(config, false),
+  return withMirrorFallback(
+    config,
+    async () => {
+      const { response, runtime } = await fetchWithDualFailover(
+        '/api/user/workspace',
+        {
+          method: 'GET',
+          headers: buildAuthHeaders(config, false),
+        },
+        config
+      );
+      const data = (await parseJsonSafe(response)) as {
+        workspace?: UserWorkspaceData;
+        error?: string;
+      };
+      if (!response.ok || !data.workspace) {
+        throw serverError(
+          data.error || 'Privater Arbeitsbereich konnte nicht geladen werden.',
+          response.status
+        );
+      }
+      return { workspace: data.workspace, runtime };
     },
-    config
+    async () => {
+      const me = await mirrorFetchAuthMe(config.authToken);
+      return {
+        workspace: mirrorGetWorkspace(me.user.userKey, me.user.displayName),
+        runtime: 'offline',
+      };
+    }
   );
-  const data = (await parseJsonSafe(response)) as {
-    workspace?: UserWorkspaceData;
-    error?: string;
-  };
-  if (!response.ok || !data.workspace) {
-    throw new Error(data.error || 'Privater Arbeitsbereich konnte nicht geladen werden.');
-  }
-  return { workspace: data.workspace, runtime };
 }
 
 export async function saveUserWorkspaceRemote(
   workspace: Omit<UserWorkspaceData, 'updatedAt'>,
   config: DualBackendConfig
 ): Promise<{ workspace: UserWorkspaceData; runtime: RuntimeTarget }> {
-  const { response, runtime } = await fetchWithDualFailover(
-    '/api/user/workspace',
-    {
-      method: 'PUT',
-      headers: buildAuthHeaders(config, true),
-      body: JSON.stringify(workspace),
+  return withMirrorFallback(
+    config,
+    async () => {
+      const { response, runtime } = await fetchWithDualFailover(
+        '/api/user/workspace',
+        {
+          method: 'PUT',
+          headers: buildAuthHeaders(config, true),
+          body: JSON.stringify(workspace),
+        },
+        config
+      );
+      const data = (await parseJsonSafe(response)) as {
+        workspace?: UserWorkspaceData;
+        error?: string;
+      };
+      if (!response.ok || !data.workspace) {
+        throw serverError(
+          data.error || 'Privater Arbeitsbereich konnte nicht gespeichert werden.',
+          response.status
+        );
+      }
+      return { workspace: data.workspace, runtime };
     },
-    config
+    async () => {
+      const me = await mirrorFetchAuthMe(config.authToken);
+      return {
+        workspace: mirrorSaveWorkspace(me.user.userKey, workspace),
+        runtime: 'offline',
+      };
+    }
   );
-  const data = (await parseJsonSafe(response)) as {
-    workspace?: UserWorkspaceData;
-    error?: string;
-  };
-  if (!response.ok || !data.workspace) {
-    throw new Error(data.error || 'Privater Arbeitsbereich konnte nicht gespeichert werden.');
-  }
-  return { workspace: data.workspace, runtime };
 }
 
 export async function fetchStoreAgents(
   config: DualBackendConfig
 ): Promise<{ items: StoreAgentApp[]; runtime: RuntimeTarget }> {
-  const { response, runtime } = await fetchWithDualFailover(
-    '/api/store/agents',
-    {
-      method: 'GET',
-      headers: buildAuthHeaders(config, false),
+  return withMirrorFallback(
+    config,
+    async () => {
+      const { response, runtime } = await fetchWithDualFailover(
+        '/api/store/agents',
+        {
+          method: 'GET',
+          headers: buildAuthHeaders(config, false),
+        },
+        config
+      );
+      const data = (await parseJsonSafe(response)) as {
+        items?: StoreAgentApp[];
+        error?: string;
+      };
+      if (!response.ok) {
+        throw serverError(data.error || 'Agent Store konnte nicht geladen werden.', response.status);
+      }
+      return { items: Array.isArray(data.items) ? data.items : [], runtime };
     },
-    config
+    () => ({ items: mirrorGetStoreAgents(), runtime: 'offline' })
   );
-  const data = (await parseJsonSafe(response)) as {
-    items?: StoreAgentApp[];
-    error?: string;
-  };
-  if (!response.ok) {
-    throw new Error(data.error || 'Agent Store konnte nicht geladen werden.');
-  }
-  return { items: Array.isArray(data.items) ? data.items : [], runtime };
 }
 
 export async function deployStoreAgent(
   agent: CustomAgentProfile,
   config: DualBackendConfig
 ): Promise<{ item: StoreAgentApp; runtime: RuntimeTarget }> {
-  const { response, runtime } = await fetchWithDualFailover(
-    '/api/store/agents',
-    {
-      method: 'POST',
-      headers: buildAuthHeaders(config, true),
-      body: JSON.stringify({ agent }),
+  return withMirrorFallback(
+    config,
+    async () => {
+      const { response, runtime } = await fetchWithDualFailover(
+        '/api/store/agents',
+        {
+          method: 'POST',
+          headers: buildAuthHeaders(config, true),
+          body: JSON.stringify({ agent }),
+        },
+        config
+      );
+      const data = (await parseJsonSafe(response)) as {
+        item?: StoreAgentApp;
+        error?: string;
+      };
+      if (!response.ok || !data.item) {
+        throw serverError(data.error || 'Deployment in den Agent Store fehlgeschlagen.', response.status);
+      }
+      return { item: data.item, runtime };
     },
-    config
+    async () => {
+      const me = await mirrorFetchAuthMe(config.authToken).catch(() => ({
+        user: { userKey: 'mirror-user', displayName: '@MirrorUser' },
+      }));
+      return {
+        item: mirrorDeployStoreAgent(agent, me.user.displayName, me.user.userKey),
+        runtime: 'offline',
+      };
+    }
   );
-  const data = (await parseJsonSafe(response)) as {
-    item?: StoreAgentApp;
-    error?: string;
-  };
-  if (!response.ok || !data.item) {
-    throw new Error(data.error || 'Deployment in den Agent Store fehlgeschlagen.');
-  }
-  return { item: data.item, runtime };
 }
 
 export async function deleteStoreAgent(
@@ -1580,7 +1816,7 @@ export async function runDualAgentScan(params: {
 
   const isOffline =
     config.preference === 'offline' ||
-    (typeof navigator !== 'undefined' && !navigator.onLine);
+    (typeof navigator !== 'undefined' && navigator.onLine === false);
 
   if (isOffline) {
     params.onRuntimeUpdate({ runtime: 'offline' });

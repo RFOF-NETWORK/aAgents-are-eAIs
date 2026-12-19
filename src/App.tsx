@@ -1808,95 +1808,121 @@ export default function App() {
       serverlessUrl: resolvedFallbackServerless,
     };
 
-    // 1. If Connect is clicked while credentials or wallet phrase are entered in the parallel Login card, login + connect together!
+    setAuthError(null);
+
+    // 1. If Connect is clicked while credentials are entered in the parallel Login card, login + connect together
     if (!authToken && autoLoginCredentials?.username?.trim() && autoLoginCredentials?.password) {
       setAuthLoading(true);
-      setAuthError(null);
       try {
         const res = await loginAccount(
           autoLoginCredentials.username.trim(),
           autoLoginCredentials.password,
           testConfig
         );
-        setBackendPreference(mode);
+        if (res.runtime !== 'offline') {
+          setBackendPreference(mode);
+        }
         setActiveRuntime(res.runtime);
         await hydrateWorkspaceForAuth(res.user, res.authToken);
-        return `Verbunden & automatisch eingeloggt als ${res.user.displayName} über ${res.runtime}.`;
+        return `Verbunden & automatisch eingeloggt als ${res.user.displayName} (${res.runtime}).`;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Anmeldung beim Verbinden fehlgeschlagen.';
+        setAuthError(msg);
+        throw err;
       } finally {
         setAuthLoading(false);
       }
     }
 
+    // 2. If Wallet & Recovery-Phrase are entered in the parallel Login card, wallet-login + connect together
     if (!authToken && autoLoginCredentials?.walletAddress?.trim() && autoLoginCredentials?.phrase?.trim()) {
       setAuthLoading(true);
-      setAuthError(null);
       try {
         const res = await loginWithWallet(
           autoLoginCredentials.walletAddress.trim(),
           autoLoginCredentials.phrase.trim(),
           testConfig
         );
-        setBackendPreference(mode);
+        if (res.runtime !== 'offline') {
+          setBackendPreference(mode);
+        }
         setActiveRuntime(res.runtime);
         await hydrateWorkspaceForAuth(res.user, res.authToken);
-        return `Verbunden & per Wallet eingeloggt als ${res.user.displayName} über ${res.runtime}.`;
+        return `Verbunden & per Wallet eingeloggt als ${res.user.displayName} (${res.runtime}).`;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Wallet-Login beim Verbinden fehlgeschlagen.';
+        setAuthError(msg);
+        throw err;
       } finally {
         setAuthLoading(false);
       }
     }
 
-    // 2. If an authToken is already active or persisted in localStorage, verify + automatically log in & hydrate!
+    // 3. If an authToken is already active or persisted in localStorage, verify + sync session & hydrate
     const existingToken =
       authToken ||
       (typeof window !== 'undefined'
         ? window.localStorage.getItem('codetrace_persistent_auth_token') || ''
         : '');
     if (existingToken) {
-      const authedTestConfig: DualBackendConfig = { ...testConfig, authToken: existingToken };
-      const [res, sess] = await Promise.all([
-        fetchAuthMe(authedTestConfig),
-        initOrSyncSession(authedTestConfig, { forceNew: false }).catch(() => null),
-      ]);
-      setActiveRuntime(res.runtime);
-      if (sess) {
-        setSessionId(sess.sessionId);
-        setSessionToken(sess.sessionToken);
-        setSessionStoreMode(sess.storeMode);
+      try {
+        const authedTestConfig: DualBackendConfig = { ...testConfig, authToken: existingToken };
+        const [res, sess] = await Promise.all([
+          fetchAuthMe(authedTestConfig),
+          initOrSyncSession(authedTestConfig, { forceNew: false }).catch(() => null),
+        ]);
+        setActiveRuntime(res.runtime);
+        if (sess) {
+          setSessionId(sess.sessionId);
+          setSessionToken(sess.sessionToken);
+          setSessionStoreMode(sess.storeMode);
+        }
+        if (!authUser || !workspaceHydrated) {
+          await hydrateWorkspaceForAuth(res.user, existingToken);
+        }
+        return `Verbunden & eingeloggt als ${res.user.displayName} (${res.runtime} · ${res.authStoreMode || 'aktiv'}).`;
+      } catch {
+        // Stale/revoked token: clear only the invalid token and seamlessly auto-login below
+        if (typeof window !== 'undefined') {
+          try {
+            window.localStorage.removeItem('codetrace_persistent_auth_token');
+            window.localStorage.removeItem('codetrace_persistent_auth_user');
+          } catch {
+            // Ignore storage errors
+          }
+        }
       }
-      if (!authUser || !workspaceHydrated) {
-        await hydrateWorkspaceForAuth(res.user, existingToken);
-      }
-      return `Verbunden & eingeloggt als ${res.user.displayName} über ${res.runtime} (${res.authStoreMode || 'aktiv'})`;
     }
 
-    // 3. Otherwise connect the Cloud session & prepare parallel login
-    const sess = await initOrSyncSession(testConfig, { forceNew: false });
-    setSessionId(sess.sessionId);
-    setSessionToken(sess.sessionToken);
-    setSessionStoreMode(sess.storeMode);
-    setActiveRuntime(sess.runtime);
-    return `Cloud erreichbar über ${sess.runtime} (${sess.storeMode}) — gib links Login-Daten ein oder klicke oben auf „System-Wallet verbinden & eintreten“, um dich direkt einzuloggen.`;
+    // 4. Logged out with no entered credentials: automatically connect & log in with a System-Wallet
+    setAuthLoading(true);
+    try {
+      const regRes = await registerWithWallet(
+        { generateSystemWallet: true, pqcStrategy: pqcStrategyPref },
+        testConfig
+      );
+      if (regRes.runtime !== 'offline') {
+        setBackendPreference(mode);
+      }
+      setActiveRuntime(regRes.runtime);
+      await hydrateWorkspaceForAuth(regRes.user, regRes.authToken);
+      return `Verbunden & automatisch per System-Wallet eingeloggt als ${regRes.user.displayName} (${regRes.runtime}).`;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Verbindung & System-Wallet-Login fehlgeschlagen.';
+      setAuthError(msg);
+      throw err;
+    } finally {
+      setAuthLoading(false);
+    }
   };
 
   const handleHeaderConnect = async () => {
     setIsCheckingSession(true);
     setHeaderConnectMessage(null);
     try {
-      const res = await initOrSyncSession(dualBackendConfig, { forceNew: false });
-      setSessionId(res.sessionId);
-      setSessionToken(res.sessionToken);
-      setActiveRuntime(res.runtime);
-      setSessionStoreMode(res.storeMode);
-      const ledger = await fetchBlockchainLedger(dualBackendConfig, selectedChainNetwork).catch(
-        () => null
-      );
-      if (ledger) setChainStatus(ledger);
-      const authPart = authUser
-        ? ` · ${await handleVerifyCloudConnect(res.runtime === 'serverless' ? 'serverless' : 'serverfull')}`
-        : ' · Center Store & CodeTrace-Blockchain bereit (System-Wallet beim Verbinden/Login erstellbar)';
-      setHeaderConnectMessage(
-        `Connect über ${res.runtime.toUpperCase()} (${res.storeMode})${authPart}`
-      );
+      const targetMode = backendPreference === 'serverless' ? 'serverless' : 'serverfull';
+      const msg = await handleVerifyCloudConnect(targetMode);
+      setHeaderConnectMessage(msg);
       setTimeout(() => setHeaderConnectMessage(null), 5000);
     } catch (err) {
       setHeaderConnectMessage(
