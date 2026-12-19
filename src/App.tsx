@@ -39,6 +39,8 @@ import { DynamicButtonSitePanel } from './components/DynamicButtonSitePanel';
 import { HistoryView, type HistoryEntry } from './components/HistoryView';
 import { LandingGateView } from './components/LandingGateView';
 import { MiniTutorialPopup, type MiniTutorialState } from './components/MiniTutorialPopup';
+import { RecoveryAccountModal } from './components/RecoveryAccountModal';
+import { RecoveryInboxBanner } from './components/RecoveryInboxBanner';
 import { SettingsView } from './components/SettingsView';
 import { BUILTIN_AGENTS } from './lib/agentTemplates';
 import {
@@ -47,10 +49,12 @@ import {
   decideProposalAsAdminRemote,
   deleteStoreAgent,
   deployStoreAgent,
+  dismissRecoveryInboxMessageRemote,
   fetchAuthMe,
   fetchBlockchainLedger,
   fetchEcosystemStats,
   fetchGovernanceCatalog,
+  fetchRecoveryInboxRemote,
   fetchStoreAgents,
   fetchSystemEvolutionState,
   fetchUserVault,
@@ -64,15 +68,19 @@ import {
   logoutAccount,
   registerAccount,
   registerWithWallet,
+  requestPasswordRecoveryRemote,
   runDualAgentScan,
   sanitizeBaseUrl,
   saveUserWorkspaceRemote,
   searchScanTargets,
+  setupRecoveryAccountRemote,
   triggerSystemEvolutionCycleRemote,
   triggerTestnetFaucet,
+  updateAccountPasswordRemote,
   updateAdminButtonSiteRemote,
   updatePqcStrategyRemote,
   updateSystemEvolutionSettingsRemote,
+  verifyPasswordRecoveryRemote,
   voteOnProposalRemote,
   type BackendPreference,
   type DualBackendConfig,
@@ -96,6 +104,7 @@ import type {
   LanguageOption,
   OAuthAppClient,
   PqcStrategyId,
+  RecoveryInboxMessage,
   SavedSettingSecret,
   ScanMatch,
   ScanResponse,
@@ -293,6 +302,10 @@ export default function App() {
   const [selectedChainNetwork, setSelectedChainNetwork] = useState<ChainNetworkId>('mainnet');
   const [chainLoading, setChainLoading] = useState(false);
   const [pqcStrategyPref, setPqcStrategyPref] = useState<PqcStrategyId>('hybrid-ml-dsa-87');
+  const [recoveryMessages, setRecoveryMessages] = useState<RecoveryInboxMessage[]>([]);
+  const [recoveryInboxLoading, setRecoveryInboxLoading] = useState(false);
+  const [recoveryModalOpenManual, setRecoveryModalOpenManual] = useState(false);
+  const [autoLogoutNotice, setAutoLogoutNotice] = useState<string | null>(null);
 
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [customAgents, setCustomAgents] = useState<CustomAgentProfile[]>(() => [
@@ -1083,6 +1096,12 @@ export default function App() {
       .then((res) => setEvolutionState(res.evolution))
       .catch(() => {});
 
+    void fetchRecoveryInboxRemote(authedConfig)
+      .then((res) => {
+        if (!res.autoLoggedOut) setRecoveryMessages(res.messages);
+      })
+      .catch(() => {});
+
     if (workspace.preferences?.backendPreference) {
       setBackendPreference(workspace.preferences.backendPreference);
     }
@@ -1092,6 +1111,7 @@ export default function App() {
     setPqcStrategyPref(
       workspace.preferences?.pqcStrategy || user.pqcStrategy || 'hybrid-ml-dsa-87'
     );
+    setAutoLogoutNotice(null);
     setAuthUser(user);
     setAuthToken(token);
     setWorkspaceHydrated(true);
@@ -1174,6 +1194,7 @@ export default function App() {
     mode: 'credentials' | 'wallet';
     username?: string;
     password?: string;
+    otherAccountPassword?: string;
     walletAddress?: string;
     phrase?: string;
     generateSystemWallet?: boolean;
@@ -1309,12 +1330,13 @@ export default function App() {
     }
   };
 
-  const handleLogout = async () => {
-    await logoutAccount(dualBackendConfig);
+  const resetLocalAuthSession = (notice?: string) => {
     setWorkspaceHydrated(false);
     setAuthUser(null);
     setAuthToken('');
     setAccountVault(null);
+    setRecoveryMessages([]);
+    setRecoveryModalOpenManual(false);
     setPqcStrategyPref('hybrid-ml-dsa-87');
     setCenterFocus('login');
     setCustomAgents([]);
@@ -1328,6 +1350,156 @@ export default function App() {
     setAAgentMenuOpen(false);
     setTutorialDismissed(false);
     setTutorialState({ open: false, step: 1 });
+    if (notice) setAutoLogoutNotice(notice);
+  };
+
+  const handleRefreshRecoveryInbox = async () => {
+    if (!authToken) return;
+    setRecoveryInboxLoading(true);
+    try {
+      const res = await fetchRecoveryInboxRemote(dualBackendConfig);
+      if (res.autoLoggedOut) {
+        resetLocalAuthSession(
+          res.message ||
+            'Dein Zweit-Account wurde automatisch abgemeldet, da dein Haupt-Account über den Einmal-Code entsperrt wurde.'
+        );
+        return;
+      }
+      setRecoveryMessages(res.messages);
+    } catch {
+      // Ignore transient poll hiccup
+    } finally {
+      setRecoveryInboxLoading(false);
+    }
+  };
+
+  const handleSetupRecoveryAccount = async (params: {
+    mode: 'create' | 'link';
+    username: string;
+    password: string;
+  }) => {
+    const res = await setupRecoveryAccountRemote(params, dualBackendConfig);
+    setAuthUser(res.user);
+    setActiveRuntime(res.runtime);
+    setAccountVault((prev) =>
+      prev
+        ? {
+            ...prev,
+            recoveryUsername: res.recoveryAccount.username,
+            recoveryDisplayName: res.recoveryAccount.displayName,
+          }
+        : prev
+    );
+    void handleRefreshChain(selectedChainNetwork).catch(() => {});
+  };
+
+  const handleRequestRecoveryCode = async (usernameInput: string): Promise<string> => {
+    const res = await requestPasswordRecoveryRemote(usernameInput, dualBackendConfig);
+    setActiveRuntime(res.runtime);
+    return res.message;
+  };
+
+  const handleVerifyRecoveryCode = async (params: {
+    username: string;
+    code: string;
+    newPassword?: string;
+  }) => {
+    const res = await verifyPasswordRecoveryRemote(params, dualBackendConfig);
+    setActiveRuntime(res.runtime);
+    if (res.revokedSecondaryUserKey && typeof BroadcastChannel !== 'undefined') {
+      try {
+        const bc = new BroadcastChannel('codetrace-auth-sync');
+        bc.postMessage({
+          type: 'RECOVERY_COMPLETED',
+          revokedUserKey: res.revokedSecondaryUserKey,
+          primaryDisplayName: res.user.displayName,
+        });
+        bc.close();
+      } catch {
+        // Non-fatal if BroadcastChannel unavailable
+      }
+    }
+    await hydrateWorkspaceForAuth(res.user, res.authToken);
+  };
+
+  const handleDismissRecoveryMessage = async (messageId: string) => {
+    if (!authToken) return;
+    try {
+      const res = await dismissRecoveryInboxMessageRemote(messageId, dualBackendConfig);
+      setRecoveryMessages(res.messages);
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleUpdateAccountPassword = async (params: {
+    target?: 'self' | 'partner';
+    newPassword: string;
+    otherAccountPassword?: string;
+  }) => {
+    const res = await updateAccountPasswordRemote(params, dualBackendConfig);
+    setAuthUser(res.user);
+    setAccountVault(res.vault);
+    setActiveRuntime(res.runtime);
+  };
+
+  useEffect(() => {
+    if (!authUser || typeof BroadcastChannel === 'undefined') return;
+    let bc: BroadcastChannel | null = null;
+    try {
+      bc = new BroadcastChannel('codetrace-auth-sync');
+      bc.onmessage = (event) => {
+        const payload = event.data as {
+          type?: string;
+          revokedUserKey?: string;
+          primaryDisplayName?: string;
+        };
+        if (payload?.type === 'RECOVERY_COMPLETED' && payload.revokedUserKey === authUser.userKey) {
+          resetLocalAuthSession(
+            `Dein Zweit-Account (${authUser.displayName}) wurde automatisch abgemeldet, da ${payload.primaryDisplayName || 'dein Haupt-Account'} mit dem Einmal-Code angemeldet wurde.`
+          );
+        }
+      };
+    } catch {
+      return;
+    }
+    return () => {
+      bc?.close();
+    };
+  }, [authUser]);
+
+  useEffect(() => {
+    if (!authUser || !authToken) return;
+    const intervalMs = authUser.isRecoveryAccount ? 4_000 : 12_000;
+    const timer = setInterval(() => {
+      void fetchRecoveryInboxRemote({
+        preference: backendPreference,
+        serverlessUrl,
+        sessionToken,
+        sessionId,
+        githubToken,
+        authToken,
+      })
+        .then((res) => {
+          if (res.autoLoggedOut) {
+            resetLocalAuthSession(
+              res.message ||
+                'Dein Zweit-Account wurde automatisch abgemeldet, da dein Haupt-Account mit dem Einmal-Code angemeldet wurde.'
+            );
+            return;
+          }
+          setRecoveryMessages(res.messages);
+        })
+        .catch(() => {
+          // Non-fatal background poll
+        });
+    }, intervalMs);
+    return () => clearInterval(timer);
+  }, [authUser, authToken, backendPreference, serverlessUrl, sessionToken, sessionId, githubToken]);
+
+  const handleLogout = async () => {
+    await logoutAccount(dualBackendConfig);
+    resetLocalAuthSession();
     setHighlightSecretId(null);
     setScanResult(null);
     setLiveSteps([]);
@@ -2155,9 +2327,13 @@ export default function App() {
             onRegister={handleRegister}
             onWalletLogin={handleWalletLogin}
             onWalletRegister={handleWalletRegister}
+            onRequestRecoveryCode={handleRequestRecoveryCode}
+            onVerifyRecoveryCode={handleVerifyRecoveryCode}
             onVerifyConnection={handleVerifyCloudConnect}
             liveChainHeight={chainStatus?.blockHeight ?? 6}
             headerConnectMessage={headerConnectMessage}
+            autoLogoutNotice={autoLogoutNotice}
+            onDismissAutoLogoutNotice={() => setAutoLogoutNotice(null)}
             ecosystemStats={ecosystemStats}
             ecosystemLoading={ecosystemStatsLoading}
             onRefreshEcosystemStats={() => void handleRefreshEcosystemStats(selectedChainNetwork)}
@@ -2166,6 +2342,15 @@ export default function App() {
           />
         ) : (
           <>
+        <RecoveryInboxBanner
+          authUser={authUser}
+          partnerDisplayName={accountVault?.partnerAccount?.displayName}
+          messages={recoveryMessages}
+          loading={recoveryInboxLoading}
+          onRefresh={() => void handleRefreshRecoveryInbox()}
+          onDismissMessage={(id) => void handleDismissRecoveryMessage(id)}
+          onUpdatePassword={handleUpdateAccountPassword}
+        />
         {governanceCatalog && governanceCatalog.liveButtonSites.length > 0 && (
           <div className="mb-5 flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5">
             <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
@@ -3231,6 +3416,7 @@ export default function App() {
             }
             onSnapshotGeneratedConfig={handleSnapshotGeneratedConfig}
             onLinkIdentity={handleLinkIdentity}
+            onUpdatePassword={handleUpdateAccountPassword}
             onSelectPqcStrategy={handleSelectPqcStrategy}
             onAnchorSettingsToChain={() =>
               handleAnchorChainBlock(
@@ -3247,6 +3433,7 @@ export default function App() {
                 targetSecretId: settingsSecrets[0]?.id,
               });
             }}
+            onOpenRecoverySetup={() => setRecoveryModalOpenManual(true)}
             onRequireLogin={() => {
               setCenterFocus('login');
               setActiveTab('center');
@@ -3428,6 +3615,17 @@ export default function App() {
             setTutorialState((prev) => ({ ...prev, open: false }));
             setTutorialDismissed(true);
           }}
+        />
+      )}
+
+      {authUser && !authUser.isRecoveryAccount && (
+        <RecoveryAccountModal
+          open={Boolean(!authUser.recoverySetupCompleted || recoveryModalOpenManual)}
+          mandatory={!authUser.recoverySetupCompleted}
+          authUser={authUser}
+          onSetup={handleSetupRecoveryAccount}
+          onLogout={() => void handleLogout()}
+          onClose={() => setRecoveryModalOpenManual(false)}
         />
       )}
 

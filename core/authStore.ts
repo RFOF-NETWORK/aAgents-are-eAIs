@@ -36,7 +36,10 @@ import type {
   ChainNetworkStatusOverview,
   CustomAgentProfile,
   OAuthAppClient,
+  PasswordCodeKind,
+  PasswordHistoryEntryView,
   PqcStrategyId,
+  RecoveryInboxMessage,
   SavedSettingSecret,
   StoreAgentApp,
   StoredHistorySummary,
@@ -49,9 +52,45 @@ import {
   toBase64Url,
 } from './sessionStore.ts';
 
+export const RFOF_NETWORK_USER_KEY = 'rfof-network';
+export const RFOF_RESERVED_RECOVERY_USERNAME = 'Satoramys';
+export const RFOF_RESERVED_RECOVERY_KEY = 'satoramys';
+
 interface EncryptedBlob {
   iv: string;
   ct: string;
+}
+
+interface StoredRecoveryMessage {
+  id: string;
+  fromUserKey: string;
+  fromDisplayName: string;
+  encryptedCode?: EncryptedBlob;
+  createdAt: string;
+  expiresAt: string;
+  used: boolean;
+  usedAt?: string;
+}
+
+interface StoredRecoveryCode {
+  id: string;
+  targetRecoveryKey: string;
+  codeHash: string;
+  createdAt: string;
+  expiresAt: number;
+  used: boolean;
+  usedAt?: string;
+  attempts: number;
+}
+
+interface StoredPasswordHistoryEntry {
+  id: string;
+  encryptedPassword: EncryptedBlob;
+  codeKind?: PasswordCodeKind;
+  usedFrom: string;
+  usedUntil?: string;
+  status: 'active' | 'retired';
+  source: PasswordHistoryEntryView['source'];
 }
 
 interface StoredAccount {
@@ -61,11 +100,21 @@ interface StoredAccount {
   role: 'owner' | 'member';
   isRfofNetwork: boolean;
   passwordHash?: string;
+  encryptedPassword?: EncryptedBlob;
+  passwordHistory?: StoredPasswordHistoryEntry[];
   walletAddress?: string;
   walletPhraseHash?: string;
   encryptedPhrase?: EncryptedBlob;
   pqcStrategy: PqcStrategyId;
   createdAt: string;
+  recoveryAccountKey?: string;
+  recoveryUsername?: string;
+  recoveryDisplayName?: string;
+  recoverySetupCompleted?: boolean;
+  isRecoveryAccount?: boolean;
+  recoveryForUserKey?: string;
+  recoveryForUsername?: string;
+  needsPasswordReset?: boolean;
 }
 
 interface PersistedDatabase {
@@ -77,6 +126,9 @@ interface PersistedDatabase {
   blockchain: ChainBlock[];
   testnetBlockchain: ChainBlock[];
   revokedTokens: string[];
+  recoveryInbox: Record<string, StoredRecoveryMessage[]>;
+  recoveryCodes: Record<string, StoredRecoveryCode[]>;
+  userTokenMinIat: Record<string, number>;
 }
 
 const memoryDb: PersistedDatabase = {
@@ -88,9 +140,13 @@ const memoryDb: PersistedDatabase = {
   blockchain: [],
   testnetBlockchain: [],
   revokedTokens: [],
+  recoveryInbox: {},
+  recoveryCodes: {},
+  userTokenMinIat: {},
 };
 
 let diskLoaded = false;
+let persistQueue: Promise<void> = Promise.resolve();
 
 export const BUILTIN_CORE_STORE_APPS: StoreAgentApp[] = [
   {
@@ -304,6 +360,15 @@ async function ensureDiskLoaded(): Promise<void> {
     if (Array.isArray(parsed.revokedTokens)) {
       memoryDb.revokedTokens = parsed.revokedTokens.slice(-500);
     }
+    if (parsed.recoveryInbox && typeof parsed.recoveryInbox === 'object') {
+      memoryDb.recoveryInbox = parsed.recoveryInbox;
+    }
+    if (parsed.recoveryCodes && typeof parsed.recoveryCodes === 'object') {
+      memoryDb.recoveryCodes = parsed.recoveryCodes;
+    }
+    if (parsed.userTokenMinIat && typeof parsed.userTokenMinIat === 'object') {
+      memoryDb.userTokenMinIat = parsed.userTokenMinIat;
+    }
   } catch {
     // First boot without prior file is expected
   }
@@ -312,20 +377,27 @@ async function ensureDiskLoaded(): Promise<void> {
 async function persistToDisk(): Promise<void> {
   const target = await resolveNodeStorePath();
   if (!target) return;
-  try {
-    const fs = await import('node:fs/promises');
-    const pathMod = await import('node:path');
-    await fs.mkdir(target.dir, { recursive: true, mode: 0o700 });
-    const tmpFile = pathMod.resolve(target.dir, 'codetrace_store.tmp.json');
-    if (!tmpFile.startsWith(target.dir + pathMod.sep)) return;
-    await fs.writeFile(tmpFile, JSON.stringify(memoryDb, null, 2), {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
-    await fs.rename(tmpFile, target.file);
-  } catch {
-    // Ignore ephemeral read-only filesystem errors
-  }
+  const task = persistQueue.then(async () => {
+    try {
+      const fs = await import('node:fs/promises');
+      const pathMod = await import('node:path');
+      await fs.mkdir(target.dir, { recursive: true, mode: 0o700 });
+      const tmpFile = pathMod.resolve(
+        target.dir,
+        `codetrace_store.${crypto.randomUUID().slice(0, 8)}.tmp.json`
+      );
+      if (!tmpFile.startsWith(target.dir + pathMod.sep)) return;
+      await fs.writeFile(tmpFile, JSON.stringify(memoryDb, null, 2), {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      await fs.rename(tmpFile, target.file);
+    } catch {
+      // Ignore ephemeral read-only filesystem errors
+    }
+  });
+  persistQueue = task.catch(() => {});
+  return task;
 }
 
 async function redisGetJson<T>(
@@ -397,8 +469,13 @@ export function normalizeUsernameInput(raw: string): {
     };
   }
   const userKey = cleaned.toLowerCase();
-  const isRfofNetwork = userKey === 'rfof-network';
-  const canonicalUsername = isRfofNetwork ? 'RFOF-NETWORK' : cleaned;
+  const isRfofNetwork = userKey === RFOF_NETWORK_USER_KEY;
+  const isReservedSatoramys = userKey === RFOF_RESERVED_RECOVERY_KEY;
+  const canonicalUsername = isRfofNetwork
+    ? 'RFOF-NETWORK'
+    : isReservedSatoramys
+    ? RFOF_RESERVED_RECOVERY_USERNAME
+    : cleaned;
   return {
     valid: true,
     userKey,
@@ -491,7 +568,8 @@ export async function issueAuthBearerToken(
   runtimeEnv?: Record<string, unknown>
 ): Promise<{ token: string; expiresAt: string; jti: string }> {
   const ttl = options?.ttlSeconds ?? 60 * 60 * 24 * 7; // 7 days
-  const expMs = Date.now() + ttl * 1000;
+  const nowMs = Date.now();
+  const expMs = nowMs + ttl * 1000;
   const jti = crypto.randomUUID();
   const payload = JSON.stringify({
     typ: 'codetrace_oauth_bearer',
@@ -504,6 +582,7 @@ export async function issueAuthBearerToken(
     scope: options?.scope || 'agent:run workspace:rw store:publish',
     cid: options?.clientId || 'codetrace-agent-center',
     jti,
+    iat: nowMs,
     exp: expMs,
   });
   const payloadB64 = toBase64Url(new TextEncoder().encode(payload));
@@ -518,7 +597,13 @@ export async function issueAuthBearerToken(
 export async function verifyAuthBearerToken(
   token: string | undefined | null,
   runtimeEnv?: Record<string, unknown>
-): Promise<{ valid: boolean; user?: AuthUser; jti?: string; scope?: string }> {
+): Promise<{
+  valid: boolean;
+  user?: AuthUser;
+  jti?: string;
+  scope?: string;
+  reason?: 'RECOVERY_AUTO_LOGOUT';
+}> {
   if (!token || typeof token !== 'string') return { valid: false };
   const parts = token.trim().split('.');
   if (parts.length !== 2) return { valid: false };
@@ -544,6 +629,7 @@ export async function verifyAuthBearerToken(
       cat?: string;
       scope?: string;
       jti?: string;
+      iat?: number;
       exp?: number;
     };
     if (
@@ -566,6 +652,15 @@ export async function verifyAuthBearerToken(
     );
     if (remoteRevoked) {
       return { valid: false };
+    }
+
+    const minIatLocal = memoryDb.userTokenMinIat[decoded.sub] || 0;
+    const minIatRemote =
+      (await redisGetJson<number>(`codetrace:miniat:${decoded.sub}`, runtimeEnv)) || 0;
+    const minIat = Math.max(minIatLocal, minIatRemote);
+    const tokenIat = typeof decoded.iat === 'number' ? decoded.iat : 0;
+    if (minIat > 0 && tokenIat < minIat) {
+      return { valid: false, reason: 'RECOVERY_AUTO_LOGOUT' };
     }
 
     const liveAccount = await resolveAccountByKey(decoded.sub, runtimeEnv);
@@ -653,6 +748,130 @@ async function decryptVaultPhrase(
   }
 }
 
+function appendPasswordHistoryEntry(
+  account: StoredAccount,
+  encryptedPassword: EncryptedBlob,
+  source: PasswordHistoryEntryView['source'],
+  nowIso: string = new Date().toISOString(),
+  codeKind: PasswordCodeKind = 'ownmanuellcode'
+): void {
+  const existing = Array.isArray(account.passwordHistory) ? [...account.passwordHistory] : [];
+
+  if (existing.length === 0 && account.encryptedPassword && source !== 'register' && source !== 'recovery-setup') {
+    existing.push({
+      id: `pwh-${crypto.randomUUID().slice(0, 10)}`,
+      encryptedPassword: account.encryptedPassword,
+      codeKind: 'ownmanuellcode',
+      usedFrom: account.createdAt || nowIso,
+      usedUntil: nowIso,
+      status: 'retired',
+      source: 'login-backfill',
+    });
+  } else {
+    for (let i = 0; i < existing.length; i++) {
+      if (existing[i].status === 'active') {
+        existing[i] = {
+          ...existing[i],
+          status: 'retired',
+          usedUntil: existing[i].usedUntil || nowIso,
+        };
+      }
+    }
+  }
+
+  existing.push({
+    id: `pwh-${crypto.randomUUID().slice(0, 10)}`,
+    encryptedPassword,
+    codeKind,
+    usedFrom: nowIso,
+    status: 'active',
+    source,
+  });
+
+  account.passwordHistory = existing;
+}
+
+function appendUsedOneTimeCodeHistoryEntry(
+  account: StoredAccount,
+  encryptedCode: EncryptedBlob,
+  codeId: string,
+  usedFromIso: string,
+  usedUntilIso: string
+): void {
+  const existing = Array.isArray(account.passwordHistory) ? [...account.passwordHistory] : [];
+  if (existing.some((item) => item.id === `pwh-otp-${codeId}`)) {
+    return;
+  }
+  existing.push({
+    id: `pwh-otp-${codeId}`,
+    encryptedPassword: encryptedCode,
+    codeKind: 'einmalcode',
+    usedFrom: usedFromIso,
+    usedUntil: usedUntilIso,
+    status: 'retired',
+    source: 'recovery-otp',
+  });
+  account.passwordHistory = existing;
+}
+
+function ensurePasswordHistoryInitialized(
+  account: StoredAccount,
+  encryptedPassword: EncryptedBlob,
+  source: PasswordHistoryEntryView['source']
+): boolean {
+  if (Array.isArray(account.passwordHistory) && account.passwordHistory.length > 0) {
+    return false;
+  }
+  account.passwordHistory = [
+    {
+      id: `pwh-${crypto.randomUUID().slice(0, 10)}`,
+      encryptedPassword,
+      codeKind: 'ownmanuellcode',
+      usedFrom: account.createdAt || new Date().toISOString(),
+      status: 'active',
+      source,
+    },
+  ];
+  return true;
+}
+
+async function decryptPasswordHistoryList(
+  account: StoredAccount,
+  runtimeEnv?: Record<string, unknown>
+): Promise<PasswordHistoryEntryView[]> {
+  const raw = Array.isArray(account.passwordHistory) ? account.passwordHistory : [];
+  if (raw.length === 0) {
+    const fallbackPw = await decryptVaultPhrase(account.encryptedPassword, runtimeEnv);
+    if (!fallbackPw) return [];
+    return [
+      {
+        id: `pwh-current-${account.userKey}`,
+        password: fallbackPw,
+        codeKind: 'ownmanuellcode',
+        usedFrom: account.createdAt || new Date().toISOString(),
+        status: 'active',
+        source: 'register',
+      },
+    ];
+  }
+  const out: PasswordHistoryEntryView[] = [];
+  for (const item of raw) {
+    const pw = await decryptVaultPhrase(item.encryptedPassword, runtimeEnv);
+    if (!pw) continue;
+    out.push({
+      id: item.id,
+      password: pw,
+      codeKind: item.codeKind === 'einmalcode' ? 'einmalcode' : 'ownmanuellcode',
+      usedFrom: item.usedFrom,
+      usedUntil: item.usedUntil,
+      status: item.status,
+      source: item.source,
+    });
+  }
+  // Show newest / active first
+  return out.sort((a, b) => Date.parse(b.usedFrom) - Date.parse(a.usedFrom));
+}
+
 function getAccountAuthMethod(account: StoredAccount): 'password' | 'wallet' | 'dual' {
   const hasPw = Boolean(account.passwordHash);
   const hasWallet = Boolean(account.walletAddress && account.walletPhraseHash);
@@ -683,6 +902,17 @@ function toPublicUser(account: StoredAccount): AuthUser {
       entityType
     ),
     createdAt: account.createdAt,
+    recoveryAccountKey: account.recoveryAccountKey,
+    recoveryUsername: account.recoveryUsername,
+    recoveryDisplayName: account.recoveryDisplayName,
+    recoverySetupCompleted: Boolean(account.recoveryAccountKey || account.recoverySetupCompleted),
+    reservedRecoveryUsername: account.isRfofNetwork
+      ? RFOF_RESERVED_RECOVERY_USERNAME
+      : undefined,
+    isRecoveryAccount: Boolean(account.isRecoveryAccount),
+    recoveryForUserKey: account.recoveryForUserKey,
+    recoveryForUsername: account.recoveryForUsername,
+    needsPasswordReset: Boolean(account.needsPasswordReset),
   };
 }
 
@@ -1231,12 +1461,31 @@ export async function registerUserAccount(
     });
   }
 
+  const isDirectSatoramysAdminClaim = norm.userKey === RFOF_RESERVED_RECOVERY_KEY;
+  const existingRfof = isDirectSatoramysAdminClaim
+    ? await resolveAccountByKey(RFOF_NETWORK_USER_KEY, runtimeEnv)
+    : undefined;
+
+  if (
+    isDirectSatoramysAdminClaim &&
+    existingRfof?.passwordHash &&
+    (await verifyPassword(password, existingRfof.passwordHash))
+  ) {
+    throw Object.assign(
+      new Error(
+        `Bitte wähle für @${RFOF_RESERVED_RECOVERY_USERNAME} ein anderes Passwort als für @RFOF-NETWORK, damit die Notfall-Wiederherstellung zuverlässig funktioniert.`
+      ),
+      { statusCode: 400 }
+    );
+  }
+
   const pqcStrategy: PqcStrategyId =
     options?.pqcStrategy && PQC_STRATEGIES[options.pqcStrategy]
       ? options.pqcStrategy
-      : 'hybrid-ml-dsa-87';
+      : existingRfof?.pqcStrategy || 'hybrid-ml-dsa-87';
 
   const passwordHash = await hashPassword(password);
+  const encryptedPassword = await encryptVaultPhrase(password, runtimeEnv);
   const now = new Date().toISOString();
 
   let walletAddress: string | undefined;
@@ -1258,11 +1507,30 @@ export async function registerUserAccount(
     role: norm.isRfofNetwork ? 'owner' : 'member',
     isRfofNetwork: norm.isRfofNetwork,
     passwordHash,
+    encryptedPassword,
+    passwordHistory: [
+      {
+        id: `pwh-${crypto.randomUUID().slice(0, 10)}`,
+        encryptedPassword,
+        codeKind: 'ownmanuellcode',
+        usedFrom: now,
+        status: 'active',
+        source: isDirectSatoramysAdminClaim ? 'recovery-setup' : 'register',
+      },
+    ],
     walletAddress,
     walletPhraseHash,
     encryptedPhrase,
     pqcStrategy,
     createdAt: now,
+    ...(isDirectSatoramysAdminClaim
+      ? {
+          isRecoveryAccount: true,
+          recoveryForUserKey: RFOF_NETWORK_USER_KEY,
+          recoveryForUsername: 'RFOF-NETWORK',
+          recoverySetupCompleted: true,
+        }
+      : {}),
   };
 
   if (!memoryDb.workspaces[norm.userKey]) {
@@ -1274,12 +1542,50 @@ export async function registerUserAccount(
     );
   }
 
+  // Admin exception: if @Satoramys is created directly, immediately link it into @RFOF-NETWORK
+  if (isDirectSatoramysAdminClaim && existingRfof) {
+    existingRfof.recoveryAccountKey = account.userKey;
+    existingRfof.recoveryUsername = account.username;
+    existingRfof.recoveryDisplayName = account.displayName;
+    existingRfof.recoverySetupCompleted = true;
+    await persistAccount(existingRfof, runtimeEnv);
+  }
+
+  // If @RFOF-NETWORK is registered after @Satoramys already exists, auto-link them
+  if (norm.isRfofNetwork) {
+    const existingSatoramys = await resolveAccountByKey(RFOF_RESERVED_RECOVERY_KEY, runtimeEnv);
+    if (existingSatoramys) {
+      account.recoveryAccountKey = existingSatoramys.userKey;
+      account.recoveryUsername = existingSatoramys.username;
+      account.recoveryDisplayName = existingSatoramys.displayName;
+      account.recoverySetupCompleted = true;
+    }
+  }
+
   await persistAccount(account, runtimeEnv);
   await redisSetJson(
     `codetrace:workspace:${norm.userKey}`,
     memoryDb.workspaces[norm.userKey],
     runtimeEnv
   );
+
+  if (isDirectSatoramysAdminClaim) {
+    await appendBlockchainBlock(
+      {
+        actionType: 'IDENTITY_LINKED',
+        actorDisplayName: account.displayName,
+        walletAddress: existingRfof?.walletAddress,
+        pqcStrategy,
+        payload: {
+          userKey: account.userKey,
+          recoveryForUserKey: RFOF_NETWORK_USER_KEY,
+          mode: 'admin-direct-claim',
+        },
+        summary: `Exklusiver Zweit-Account ${account.displayName} direkt erstellt und mit @RFOF-NETWORK verknüpft`,
+      },
+      runtimeEnv
+    );
+  }
 
   if (walletAddress) {
     await appendBlockchainBlock(
@@ -1325,6 +1631,21 @@ export async function loginUserAccount(
 
   if (!account || !account.passwordHash || !(await verifyPassword(password, account.passwordHash))) {
     throw Object.assign(new Error('Nutzername oder Passwort falsch.'), { statusCode: 401 });
+  }
+
+  let accountChanged = false;
+  if (!account.encryptedPassword) {
+    account.encryptedPassword = await encryptVaultPhrase(password, runtimeEnv);
+    accountChanged = true;
+  }
+  if (
+    account.encryptedPassword &&
+    ensurePasswordHistoryInitialized(account, account.encryptedPassword, 'login-backfill')
+  ) {
+    accountChanged = true;
+  }
+  if (accountChanged) {
+    await persistAccount(account, runtimeEnv);
   }
 
   const user = toPublicUser(account);
@@ -1496,6 +1817,7 @@ export async function linkAccountIdentity(
     mode: 'credentials' | 'wallet';
     username?: string;
     password?: string;
+    otherAccountPassword?: string;
     walletAddress?: string;
     phrase?: string;
     generateSystemWallet?: boolean;
@@ -1524,6 +1846,12 @@ export async function linkAccountIdentity(
     if (!norm.valid) {
       throw Object.assign(new Error(norm.error || 'Ungültiger Nutzername.'), { statusCode: 400 });
     }
+    if (norm.userKey === RFOF_RESERVED_RECOVERY_KEY && account.userKey !== RFOF_RESERVED_RECOVERY_KEY) {
+      throw Object.assign(
+        new Error(`@${RFOF_RESERVED_RECOVERY_USERNAME} ist fest für @RFOF-NETWORK reserviert.`),
+        { statusCode: 403 }
+      );
+    }
     if (
       typeof params.password !== 'string' ||
       params.password.length < 8 ||
@@ -1532,6 +1860,52 @@ export async function linkAccountIdentity(
       throw Object.assign(new Error('Das Passwort muss mindestens 8 Zeichen lang sein.'), {
         statusCode: 400,
       });
+    }
+
+    const partnerKey = account.isRecoveryAccount
+      ? account.recoveryForUserKey
+      : account.recoveryAccountKey;
+    if (account.passwordHash && partnerKey) {
+      const partner = await resolveAccountByKey(partnerKey, runtimeEnv);
+      if (partner?.passwordHash) {
+        if (
+          typeof params.otherAccountPassword !== 'string' ||
+          !params.otherAccountPassword ||
+          !(await verifyPassword(params.otherAccountPassword, partner.passwordHash))
+        ) {
+          throw Object.assign(
+            new Error(
+              `Zum Ändern des Passworts ist das Passwort deines verknüpften Accounts (${partner.displayName}) erforderlich.`
+            ),
+            { statusCode: 401 }
+          );
+        }
+        if (await verifyPassword(params.password, partner.passwordHash)) {
+          throw Object.assign(
+            new Error(
+              `Bitte wähle ein anderes Passwort als das von ${partner.displayName}.`
+            ),
+            { statusCode: 400 }
+          );
+        }
+        let partnerChanged = false;
+        if (!partner.encryptedPassword) {
+          partner.encryptedPassword = await encryptVaultPhrase(
+            params.otherAccountPassword,
+            runtimeEnv
+          );
+          partnerChanged = true;
+        }
+        if (
+          partner.encryptedPassword &&
+          ensurePasswordHistoryInitialized(partner, partner.encryptedPassword, 'login-backfill')
+        ) {
+          partnerChanged = true;
+        }
+        if (partnerChanged) {
+          await persistAccount(partner, runtimeEnv);
+        }
+      }
     }
 
     const takenKey =
@@ -1547,11 +1921,15 @@ export async function linkAccountIdentity(
     if (account.username) {
       delete memoryDb.usernameIndex[account.username.toLowerCase()];
     }
+    const newEncryptedPw = await encryptVaultPhrase(params.password, runtimeEnv);
+    appendPasswordHistoryEntry(account, newEncryptedPw, 'link');
     account.username = norm.username;
     account.displayName = norm.displayName;
     account.isRfofNetwork = account.isRfofNetwork || norm.isRfofNetwork;
     if (account.isRfofNetwork) account.role = 'owner';
     account.passwordHash = await hashPassword(params.password);
+    account.encryptedPassword = newEncryptedPw;
+    account.needsPasswordReset = false;
     account.pqcStrategy = activeStrategy;
 
     await persistAccount(account, runtimeEnv);
@@ -1665,13 +2043,39 @@ export async function getAccountVault(
     throw Object.assign(new Error('Konto nicht gefunden.'), { statusCode: 404 });
   }
   const recoveryPhrase = await decryptVaultPhrase(account.encryptedPhrase, runtimeEnv);
+  const ownPassword = await decryptVaultPhrase(account.encryptedPassword, runtimeEnv);
+  const ownPasswordHistory = await decryptPasswordHistoryList(account, runtimeEnv);
   const entityType: AgentEntityType =
     account.isRfofNetwork || account.role === 'owner' ? 'admin-agent' : 'user-agent';
+
+  let partnerAccount: AccountVaultInfo['partnerAccount'];
+  const partnerKey = account.isRecoveryAccount
+    ? account.recoveryForUserKey
+    : account.recoveryAccountKey;
+  if (partnerKey) {
+    const partner = await resolveAccountByKey(partnerKey, runtimeEnv);
+    if (partner) {
+      const partnerPassword = await decryptVaultPhrase(partner.encryptedPassword, runtimeEnv);
+      const partnerPasswordHistory = await decryptPasswordHistoryList(partner, runtimeEnv);
+      partnerAccount = {
+        userKey: partner.userKey,
+        username: partner.username,
+        displayName: partner.displayName,
+        role: account.isRecoveryAccount ? 'primary' : 'recovery',
+        hasPassword: Boolean(partner.passwordHash),
+        password: partnerPassword,
+        passwordHistory: partnerPasswordHistory,
+      };
+    }
+  }
+
   return {
     userKey: account.userKey,
     username: account.username,
     displayName: account.displayName,
     hasPassword: Boolean(account.passwordHash),
+    ownPassword,
+    ownPasswordHistory,
     hasWallet: Boolean(account.walletAddress && account.walletPhraseHash),
     walletAddress: account.walletAddress,
     recoveryPhrase,
@@ -1682,7 +2086,667 @@ export async function getAccountVault(
       account.walletAddress,
       entityType
     ),
+    recoveryUsername: account.recoveryUsername,
+    recoveryDisplayName: account.recoveryDisplayName,
+    reservedRecoveryUsername: account.isRfofNetwork
+      ? RFOF_RESERVED_RECOVERY_USERNAME
+      : undefined,
+    isRecoveryAccount: Boolean(account.isRecoveryAccount),
+    recoveryForUsername: account.recoveryForUsername,
+    requiresOtherAccountPassword: Boolean(partnerAccount),
+    partnerAccount,
   };
+}
+
+function generateRecoveryOneTimeCode(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const buf = new Uint8Array(8);
+  crypto.getRandomValues(buf);
+  const chars = Array.from(buf, (b) => alphabet[b % alphabet.length]);
+  return `${chars.slice(0, 4).join('')}-${chars.slice(4, 8).join('')}`;
+}
+
+function normalizeOtpInput(raw: string): string {
+  return raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+async function sha256Hex(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
+  return toHex(new Uint8Array(digest));
+}
+
+function timingSafeEqualHex(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+export async function setupRecoveryAccount(
+  primaryUserKey: string,
+  params: {
+    mode: 'create' | 'link';
+    username: string;
+    password: string;
+  },
+  runtimeEnv?: Record<string, unknown>
+): Promise<{
+  user: AuthUser;
+  recoveryAccount: {
+    userKey: string;
+    username: string;
+    displayName: string;
+    mode: 'create' | 'link';
+  };
+}> {
+  await ensureDiskLoaded();
+  const primary = await resolveAccountByKey(primaryUserKey, runtimeEnv);
+  if (!primary) {
+    throw Object.assign(new Error('Hauptkonto nicht gefunden.'), { statusCode: 404 });
+  }
+  if (primary.isRecoveryAccount) {
+    throw Object.assign(
+      new Error('Ein Zweit-Account (Recovery-Postfach) benötigt keinen weiteren Zweit-Account.'),
+      { statusCode: 400 }
+    );
+  }
+
+  const desiredRaw =
+    primary.isRfofNetwork && !params.username.trim()
+      ? RFOF_RESERVED_RECOVERY_USERNAME
+      : params.username;
+  const norm = normalizeUsernameInput(desiredRaw);
+  if (!norm.valid) {
+    throw Object.assign(new Error(norm.error || 'Ungültiger Nutzername für den Zweit-Account.'), {
+      statusCode: 400,
+    });
+  }
+  if (norm.userKey === primary.userKey) {
+    throw Object.assign(
+      new Error('Der Zweit-Account muss einen anderen Nutzernamen als dein Hauptkonto haben.'),
+      { statusCode: 400 }
+    );
+  }
+  if (primary.isRfofNetwork && norm.userKey !== RFOF_RESERVED_RECOVERY_KEY) {
+    throw Object.assign(
+      new Error(
+        `Für @RFOF-NETWORK ist der Zweit-Account fest auf @${RFOF_RESERVED_RECOVERY_USERNAME} festgelegt.`
+      ),
+      { statusCode: 400 }
+    );
+  }
+  if (!primary.isRfofNetwork && norm.userKey === RFOF_RESERVED_RECOVERY_KEY) {
+    throw Object.assign(
+      new Error(
+        `@${RFOF_RESERVED_RECOVERY_USERNAME} ist fest für @RFOF-NETWORK reserviert.`
+      ),
+      { statusCode: 403 }
+    );
+  }
+
+  if (
+    typeof params.password !== 'string' ||
+    params.password.length < 8 ||
+    params.password.length > 128
+  ) {
+    throw Object.assign(
+      new Error('Das Passwort des Zweit-Accounts muss mindestens 8 Zeichen lang sein.'),
+      { statusCode: 400 }
+    );
+  }
+
+  if (primary.passwordHash && (await verifyPassword(params.password, primary.passwordHash))) {
+    throw Object.assign(
+      new Error(
+        'Bitte wähle für den Zweit-Account ein anderes Passwort als für dein Hauptkonto, damit du dich im Notfall immer noch einloggen kannst.'
+      ),
+      { statusCode: 400 }
+    );
+  }
+
+  const indexedKey =
+    memoryDb.usernameIndex[norm.userKey] ||
+    (await redisGetJson<string>(`codetrace:uname:${norm.userKey}`, runtimeEnv)) ||
+    norm.userKey;
+  const existing = await resolveAccountByKey(indexedKey, runtimeEnv);
+
+  let secondary: StoredAccount;
+
+  if (params.mode === 'create') {
+    if (existing) {
+      throw Object.assign(
+        new Error(
+          `Der Zweit-Account ${norm.displayName} existiert bereits und kann nicht erneut erstellt werden.`
+        ),
+        { statusCode: 409 }
+      );
+    }
+    const now = new Date().toISOString();
+    const secEncPw = await encryptVaultPhrase(params.password, runtimeEnv);
+    secondary = {
+      userKey: norm.userKey,
+      username: norm.username,
+      displayName: norm.displayName,
+      role: 'member',
+      isRfofNetwork: false,
+      passwordHash: await hashPassword(params.password),
+      encryptedPassword: secEncPw,
+      passwordHistory: [
+        {
+          id: `pwh-${crypto.randomUUID().slice(0, 10)}`,
+          encryptedPassword: secEncPw,
+          codeKind: 'ownmanuellcode',
+          usedFrom: now,
+          status: 'active',
+          source: 'recovery-setup',
+        },
+      ],
+      pqcStrategy: primary.pqcStrategy || 'hybrid-ml-dsa-87',
+      createdAt: now,
+      isRecoveryAccount: true,
+      recoveryForUserKey: primary.userKey,
+      recoveryForUsername: primary.username,
+      recoverySetupCompleted: true,
+    };
+    if (!memoryDb.workspaces[norm.userKey]) {
+      memoryDb.workspaces[norm.userKey] = createDefaultWorkspaceForUser(
+        norm.username,
+        norm.displayName,
+        secondary.pqcStrategy
+      );
+    }
+    await persistAccount(secondary, runtimeEnv);
+    await redisSetJson(
+      `codetrace:workspace:${norm.userKey}`,
+      memoryDb.workspaces[norm.userKey],
+      runtimeEnv
+    );
+  } else {
+    if (
+      !existing ||
+      !existing.passwordHash ||
+      !(await verifyPassword(params.password, existing.passwordHash))
+    ) {
+      throw Object.assign(
+        new Error('Zweit-Account nicht gefunden oder Passwort des Zweit-Accounts falsch.'),
+        { statusCode: 401 }
+      );
+    }
+    if (
+      existing.recoveryForUserKey &&
+      existing.recoveryForUserKey !== primary.userKey
+    ) {
+      throw Object.assign(
+        new Error(
+          `${existing.displayName} ist bereits als Zweit-Account mit einem anderen Konto verknüpft.`
+        ),
+        { statusCode: 409 }
+      );
+    }
+    if (!existing.encryptedPassword) {
+      existing.encryptedPassword = await encryptVaultPhrase(params.password, runtimeEnv);
+    }
+    if (existing.encryptedPassword) {
+      ensurePasswordHistoryInitialized(existing, existing.encryptedPassword, 'login-backfill');
+    }
+    existing.isRecoveryAccount = true;
+    existing.recoveryForUserKey = primary.userKey;
+    existing.recoveryForUsername = primary.username;
+    existing.recoverySetupCompleted = true;
+    secondary = existing;
+    await persistAccount(secondary, runtimeEnv);
+  }
+
+  primary.recoveryAccountKey = secondary.userKey;
+  primary.recoveryUsername = secondary.username;
+  primary.recoveryDisplayName = secondary.displayName;
+  primary.recoverySetupCompleted = true;
+  await persistAccount(primary, runtimeEnv);
+
+  await appendBlockchainBlock(
+    {
+      actionType: 'IDENTITY_LINKED',
+      actorDisplayName: primary.displayName,
+      walletAddress: primary.walletAddress,
+      pqcStrategy: primary.pqcStrategy || 'hybrid-ml-dsa-87',
+      payload: {
+        userKey: primary.userKey,
+        recoveryLinked: true,
+        mode: params.mode,
+      },
+      summary: `Wiederherstellungs-Zweit-Account für ${primary.displayName} sicher verknüpft`,
+    },
+    runtimeEnv
+  );
+
+  return {
+    user: toPublicUser(primary),
+    recoveryAccount: {
+      userKey: secondary.userKey,
+      username: secondary.username,
+      displayName: secondary.displayName,
+      mode: params.mode,
+    },
+  };
+}
+
+export async function requestPasswordRecoveryCode(
+  rawPrimaryUsername: string,
+  runtimeEnv?: Record<string, unknown>
+): Promise<{
+  ok: true;
+  message: string;
+  expiresInMinutes: number;
+  delivered: boolean;
+}> {
+  await ensureDiskLoaded();
+  const norm = normalizeUsernameInput(rawPrimaryUsername || '');
+  const genericMsg =
+    'Falls für dieses Konto ein Zweit-Account eingerichtet ist, wurde ein Einmal-Code (15 Minuten gültig) dorthin gesendet. Öffne ggf. einen neuen Browser-Tab, melde dich im Zweit-Account an und lies den Code dort ab.';
+
+  if (!norm.valid) {
+    return { ok: true, message: genericMsg, expiresInMinutes: 15, delivered: false };
+  }
+
+  const mappedKey =
+    memoryDb.usernameIndex[norm.userKey] ||
+    (await redisGetJson<string>(`codetrace:uname:${norm.userKey}`, runtimeEnv)) ||
+    norm.userKey;
+  const primary = await resolveAccountByKey(mappedKey, runtimeEnv);
+  if (!primary || !primary.recoveryAccountKey) {
+    return { ok: true, message: genericMsg, expiresInMinutes: 15, delivered: false };
+  }
+
+  const secondary = await resolveAccountByKey(primary.recoveryAccountKey, runtimeEnv);
+  if (!secondary) {
+    return { ok: true, message: genericMsg, expiresInMinutes: 15, delivered: false };
+  }
+
+  const code = generateRecoveryOneTimeCode();
+  const normalizedCode = normalizeOtpInput(code);
+  const codeHash = await sha256Hex(`codetrace-otp:${primary.userKey}:${normalizedCode}`);
+  const nowMs = Date.now();
+  const expiresMs = nowMs + 15 * 60 * 1000;
+  const createdAt = new Date(nowMs).toISOString();
+  const expiresAt = new Date(expiresMs).toISOString();
+  const messageId = `otp-${crypto.randomUUID().slice(0, 10)}`;
+
+  // Invalidate prior unused codes for this primary account
+  const prevCodes = (memoryDb.recoveryCodes[primary.userKey] || []).map((c) => ({
+    ...c,
+    used: true,
+  }));
+  memoryDb.recoveryCodes[primary.userKey] = [
+    ...prevCodes.slice(-4),
+    {
+      id: messageId,
+      targetRecoveryKey: secondary.userKey,
+      codeHash,
+      createdAt,
+      expiresAt: expiresMs,
+      used: false,
+      attempts: 0,
+    },
+  ];
+
+  const encryptedCode = await encryptVaultPhrase(code, runtimeEnv);
+  const prevInbox = memoryDb.recoveryInbox[secondary.userKey] || [];
+  memoryDb.recoveryInbox[secondary.userKey] = [
+    {
+      id: messageId,
+      fromUserKey: primary.userKey,
+      fromDisplayName: primary.displayName,
+      encryptedCode,
+      createdAt,
+      expiresAt,
+      used: false,
+    },
+    ...prevInbox.slice(0, 9),
+  ];
+
+  await persistToDisk();
+  await redisSetJson(
+    `codetrace:recovery:codes:${primary.userKey}`,
+    memoryDb.recoveryCodes[primary.userKey],
+    runtimeEnv
+  );
+  await redisSetJson(
+    `codetrace:recovery:inbox:${secondary.userKey}`,
+    memoryDb.recoveryInbox[secondary.userKey],
+    runtimeEnv
+  );
+
+  return { ok: true, message: genericMsg, expiresInMinutes: 15, delivered: true };
+}
+
+export async function getRecoveryInboxMessages(
+  secondaryUserKey: string,
+  runtimeEnv?: Record<string, unknown>
+): Promise<RecoveryInboxMessage[]> {
+  await ensureDiskLoaded();
+  const remote = await redisGetJson<StoredRecoveryMessage[]>(
+    `codetrace:recovery:inbox:${secondaryUserKey}`,
+    runtimeEnv
+  );
+  if (Array.isArray(remote)) {
+    memoryDb.recoveryInbox[secondaryUserKey] = remote;
+  }
+  const rawList = memoryDb.recoveryInbox[secondaryUserKey] || [];
+  const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+  const activeList = rawList.filter((m) => Date.parse(m.createdAt) >= cutoff);
+
+  const decrypted: RecoveryInboxMessage[] = [];
+  for (const item of activeList) {
+    const code = item.used
+      ? '••••-••••'
+      : (await decryptVaultPhrase(item.encryptedCode, runtimeEnv)) || 'Abgelaufen';
+    decrypted.push({
+      id: item.id,
+      fromUserKey: item.fromUserKey,
+      fromDisplayName: item.fromDisplayName,
+      code,
+      createdAt: item.createdAt,
+      expiresAt: item.expiresAt,
+      used: item.used,
+      usedAt: item.usedAt,
+    });
+  }
+  return decrypted;
+}
+
+export async function dismissRecoveryInboxMessage(
+  secondaryUserKey: string,
+  messageId: string,
+  runtimeEnv?: Record<string, unknown>
+): Promise<void> {
+  await ensureDiskLoaded();
+  const list = memoryDb.recoveryInbox[secondaryUserKey] || [];
+  memoryDb.recoveryInbox[secondaryUserKey] = list.filter((m) => m.id !== messageId);
+  await persistToDisk();
+  await redisSetJson(
+    `codetrace:recovery:inbox:${secondaryUserKey}`,
+    memoryDb.recoveryInbox[secondaryUserKey],
+    runtimeEnv
+  );
+}
+
+export async function verifyPasswordRecoveryCode(
+  params: {
+    username: string;
+    code: string;
+    newPassword?: string;
+  },
+  runtimeEnv?: Record<string, unknown>
+): Promise<{
+  user: AuthUser;
+  token: string;
+  expiresAt: string;
+  revokedSecondaryUserKey?: string;
+}> {
+  await ensureDiskLoaded();
+  const norm = normalizeUsernameInput(params.username || '');
+  const normalizedCode = normalizeOtpInput(params.code || '');
+  if (!norm.valid || normalizedCode.length < 6) {
+    throw Object.assign(new Error('Nutzername oder Einmal-Code ungültig.'), { statusCode: 401 });
+  }
+
+  const mappedKey =
+    memoryDb.usernameIndex[norm.userKey] ||
+    (await redisGetJson<string>(`codetrace:uname:${norm.userKey}`, runtimeEnv)) ||
+    norm.userKey;
+  const primary = await resolveAccountByKey(mappedKey, runtimeEnv);
+  if (!primary) {
+    throw Object.assign(new Error('Einmal-Code ungültig oder abgelaufen.'), { statusCode: 401 });
+  }
+
+  const remoteCodes = await redisGetJson<StoredRecoveryCode[]>(
+    `codetrace:recovery:codes:${primary.userKey}`,
+    runtimeEnv
+  );
+  if (Array.isArray(remoteCodes)) {
+    memoryDb.recoveryCodes[primary.userKey] = remoteCodes;
+  }
+  const codes = memoryDb.recoveryCodes[primary.userKey] || [];
+  const active = codes.find((c) => !c.used && c.expiresAt > Date.now());
+  if (!active || active.attempts >= 5) {
+    throw Object.assign(
+      new Error('Kein gültiger Einmal-Code aktiv oder zu viele Fehlversuche. Fordere einen neuen Code an.'),
+      { statusCode: 401 }
+    );
+  }
+
+  const expectedHash = await sha256Hex(`codetrace-otp:${primary.userKey}:${normalizedCode}`);
+  if (!timingSafeEqualHex(expectedHash, active.codeHash)) {
+    active.attempts += 1;
+    if (active.attempts >= 5) active.used = true;
+    await persistToDisk();
+    await redisSetJson(
+      `codetrace:recovery:codes:${primary.userKey}`,
+      memoryDb.recoveryCodes[primary.userKey],
+      runtimeEnv
+    );
+    throw Object.assign(new Error('Einmal-Code ist falsch.'), { statusCode: 401 });
+  }
+
+  const hasNewPassword = Boolean(params.newPassword && params.newPassword.trim());
+  if (hasNewPassword) {
+    const pwCheck = params.newPassword!;
+    if (pwCheck.length < 8 || pwCheck.length > 128) {
+      throw Object.assign(new Error('Das neue Passwort muss mindestens 8 Zeichen lang sein.'), {
+        statusCode: 400,
+      });
+    }
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  active.used = true;
+  active.usedAt = nowIso;
+
+  const secondaryKey = active.targetRecoveryKey || primary.recoveryAccountKey;
+  let archivedOtpBlob: EncryptedBlob | undefined;
+  if (secondaryKey) {
+    const inbox = memoryDb.recoveryInbox[secondaryKey] || [];
+    const matchedMsg = inbox.find((m) => m.id === active.id);
+    if (matchedMsg?.encryptedCode) {
+      archivedOtpBlob = matchedMsg.encryptedCode;
+    }
+    // Wipe the plaintext-encrypted OTP from the inbox banner and mark as used
+    memoryDb.recoveryInbox[secondaryKey] = inbox.map((m) =>
+      m.id === active.id
+        ? { ...m, used: true, usedAt: nowIso, encryptedCode: undefined }
+        : m
+    );
+    // Immediately revoke all active sessions of the secondary recovery account across all tabs/devices
+    memoryDb.userTokenMinIat[secondaryKey] = nowMs + 1;
+    await redisSetJson(
+      `codetrace:recovery:inbox:${secondaryKey}`,
+      memoryDb.recoveryInbox[secondaryKey],
+      runtimeEnv
+    );
+    await redisSetJson(`codetrace:miniat:${secondaryKey}`, nowMs + 1, runtimeEnv);
+  }
+
+  // Always archive the used Einmalcode in primary's immutable password history (marked retired & einmalcode)
+  if (!archivedOtpBlob) {
+    const formattedCode =
+      normalizedCode.length === 8
+        ? `${normalizedCode.slice(0, 4)}-${normalizedCode.slice(4, 8)}`
+        : normalizedCode;
+    archivedOtpBlob = await encryptVaultPhrase(formattedCode, runtimeEnv);
+  }
+  appendUsedOneTimeCodeHistoryEntry(
+    primary,
+    archivedOtpBlob,
+    active.id,
+    active.createdAt,
+    nowIso
+  );
+
+  if (hasNewPassword) {
+    const pw = params.newPassword!;
+    const newPrimaryEnc = await encryptVaultPhrase(pw, runtimeEnv);
+    appendPasswordHistoryEntry(primary, newPrimaryEnc, 'recovery-otp', nowIso, 'ownmanuellcode');
+    primary.passwordHash = await hashPassword(pw);
+    primary.encryptedPassword = newPrimaryEnc;
+    primary.needsPasswordReset = false;
+  } else {
+    primary.needsPasswordReset = true;
+  }
+
+  await persistAccount(primary, runtimeEnv);
+  await redisSetJson(
+    `codetrace:recovery:codes:${primary.userKey}`,
+    memoryDb.recoveryCodes[primary.userKey],
+    runtimeEnv
+  );
+
+  await appendBlockchainBlock(
+    {
+      actionType: 'SETTINGS_ANCHOR',
+      actorDisplayName: primary.displayName,
+      walletAddress: primary.walletAddress,
+      pqcStrategy: primary.pqcStrategy || 'hybrid-ml-dsa-87',
+      payload: {
+        userKey: primary.userKey,
+        event: 'recovery-otp-login',
+        passwordChanged: Boolean(params.newPassword && params.newPassword.trim()),
+      },
+      summary: `Passwort-Wiederherstellung per Einmal-Code für ${primary.displayName} abgeschlossen`,
+    },
+    runtimeEnv
+  );
+
+  const user = toPublicUser(primary);
+  const issued = await issueAuthBearerToken(user, undefined, runtimeEnv);
+  return {
+    user,
+    token: issued.token,
+    expiresAt: issued.expiresAt,
+    revokedSecondaryUserKey: secondaryKey,
+  };
+}
+
+export async function updateAccountPassword(
+  userKey: string,
+  params: {
+    target?: 'self' | 'partner';
+    newPassword: string;
+    otherAccountPassword?: string;
+  },
+  runtimeEnv?: Record<string, unknown>
+): Promise<{ user: AuthUser; vault: AccountVaultInfo }> {
+  await ensureDiskLoaded();
+  const account = await resolveAccountByKey(userKey, runtimeEnv);
+  if (!account) {
+    throw Object.assign(new Error('Konto nicht gefunden.'), { statusCode: 404 });
+  }
+  const { newPassword, otherAccountPassword } = params;
+  const targetMode: 'self' | 'partner' = params.target === 'partner' ? 'partner' : 'self';
+
+  if (typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 128) {
+    throw Object.assign(new Error('Das neue Passwort muss mindestens 8 Zeichen lang sein.'), {
+      statusCode: 400,
+    });
+  }
+
+  const partnerKey = account.isRecoveryAccount
+    ? account.recoveryForUserKey
+    : account.recoveryAccountKey;
+  const partner = partnerKey ? await resolveAccountByKey(partnerKey, runtimeEnv) : undefined;
+
+  if (targetMode === 'partner' && !partner) {
+    throw Object.assign(new Error('Kein verknüpfter Zweit-/Haupt-Account vorhanden.'), {
+      statusCode: 400,
+    });
+  }
+
+  const targetAccount = targetMode === 'partner' ? partner! : account;
+  const verifierAccount = targetMode === 'partner' ? account : partner;
+
+  if (verifierAccount?.passwordHash) {
+    if (
+      typeof otherAccountPassword !== 'string' ||
+      !otherAccountPassword ||
+      !(await verifyPassword(otherAccountPassword, verifierAccount.passwordHash))
+    ) {
+      throw Object.assign(
+        new Error(
+          `Zum Ändern des Passworts von ${targetAccount.displayName} musst du das Passwort des anderen Accounts (${verifierAccount.displayName}) korrekt eingeben.`
+        ),
+        { statusCode: 401 }
+      );
+    }
+    let verifierChanged = false;
+    if (!verifierAccount.encryptedPassword) {
+      verifierAccount.encryptedPassword = await encryptVaultPhrase(
+        otherAccountPassword,
+        runtimeEnv
+      );
+      verifierChanged = true;
+    }
+    if (
+      verifierAccount.encryptedPassword &&
+      ensurePasswordHistoryInitialized(
+        verifierAccount,
+        verifierAccount.encryptedPassword,
+        'login-backfill'
+      )
+    ) {
+      verifierChanged = true;
+    }
+    if (verifierChanged) {
+      await persistAccount(verifierAccount, runtimeEnv);
+    }
+    if (await verifyPassword(newPassword, verifierAccount.passwordHash)) {
+      throw Object.assign(
+        new Error(
+          `Bitte wähle ein anderes Passwort als das von ${verifierAccount.displayName}, damit beide Accounts getrennt bleiben.`
+        ),
+        { statusCode: 400 }
+      );
+    }
+  } else if (account.passwordHash) {
+    // Fallback when no partner account is linked yet: require the account's own current password
+    if (
+      typeof otherAccountPassword !== 'string' ||
+      !otherAccountPassword ||
+      !(await verifyPassword(otherAccountPassword, account.passwordHash))
+    ) {
+      throw Object.assign(
+        new Error('Bitte bestätige die Änderung mit deinem aktuellen Passwort.'),
+        { statusCode: 401 }
+      );
+    }
+  }
+
+  const newTargetEnc = await encryptVaultPhrase(newPassword, runtimeEnv);
+  appendPasswordHistoryEntry(targetAccount, newTargetEnc, 'password-change');
+  targetAccount.passwordHash = await hashPassword(newPassword);
+  targetAccount.encryptedPassword = newTargetEnc;
+  targetAccount.needsPasswordReset = false;
+  await persistAccount(targetAccount, runtimeEnv);
+
+  await appendBlockchainBlock(
+    {
+      actionType: 'SETTINGS_ANCHOR',
+      actorDisplayName: account.displayName,
+      walletAddress: account.walletAddress,
+      pqcStrategy: account.pqcStrategy || 'hybrid-ml-dsa-87',
+      payload: {
+        userKey: account.userKey,
+        event: targetMode === 'partner' ? 'partner-password-updated' : 'password-updated',
+        verifiedViaOtherAccount: Boolean(verifierAccount?.passwordHash),
+      },
+      summary: `Passwort von ${targetAccount.displayName} nach Gegenkonto-Prüfung aktualisiert`,
+    },
+    runtimeEnv
+  );
+
+  const vault = await getAccountVault(account.userKey, runtimeEnv);
+  return { user: toPublicUser(account), vault };
 }
 
 export async function getUserWorkspace(

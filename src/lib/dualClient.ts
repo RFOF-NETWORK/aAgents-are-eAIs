@@ -22,6 +22,7 @@ import type {
   GovernanceCatalogState,
   LanguageOption,
   PqcStrategyId,
+  RecoveryInboxMessage,
   ScanMatch,
   ScanResponse,
   ScanSourceMode,
@@ -358,6 +359,7 @@ export async function linkAccountCredentials(
     mode: 'credentials' | 'wallet';
     username?: string;
     password?: string;
+    otherAccountPassword?: string;
     walletAddress?: string;
     phrase?: string;
     generateSystemWallet?: boolean;
@@ -407,6 +409,193 @@ export async function fetchUserVault(
     throw new Error(data.error || 'Account-Tresor konnte nicht geladen werden.');
   }
   return { vault: data.vault, runtime };
+}
+
+export async function setupRecoveryAccountRemote(
+  params: { mode: 'create' | 'link'; username: string; password: string },
+  config: DualBackendConfig
+): Promise<{
+  user: AuthUser;
+  recoveryAccount: { userKey: string; username: string; displayName: string; mode: 'create' | 'link' };
+  runtime: RuntimeTarget;
+}> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/auth/recovery/setup',
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(config, true),
+      body: JSON.stringify(params),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    user?: AuthUser;
+    recoveryAccount?: { userKey: string; username: string; displayName: string; mode: 'create' | 'link' };
+    error?: string;
+  };
+  if (!response.ok || !data.user || !data.recoveryAccount) {
+    throw new Error(data.error || 'Zweit-Account konnte nicht eingerichtet werden.');
+  }
+  return { user: data.user, recoveryAccount: data.recoveryAccount, runtime };
+}
+
+export async function requestPasswordRecoveryRemote(
+  username: string,
+  config: DualBackendConfig
+): Promise<{ ok: true; message: string; expiresInMinutes: number; delivered: boolean; runtime: RuntimeTarget }> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/auth/recovery/request',
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(config, true),
+      body: JSON.stringify({ username }),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    ok?: boolean;
+    message?: string;
+    expiresInMinutes?: number;
+    delivered?: boolean;
+    error?: string;
+  };
+  if (!response.ok || !data.message) {
+    throw new Error(data.error || 'Einmal-Code konnte nicht angefordert werden.');
+  }
+  return {
+    ok: true,
+    message: data.message,
+    expiresInMinutes: data.expiresInMinutes ?? 15,
+    delivered: Boolean(data.delivered),
+    runtime,
+  };
+}
+
+export async function verifyPasswordRecoveryRemote(
+  params: { username: string; code: string; newPassword?: string },
+  config: DualBackendConfig
+): Promise<{
+  user: AuthUser;
+  authToken: string;
+  revokedSecondaryUserKey?: string;
+  runtime: RuntimeTarget;
+}> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/auth/recovery/verify',
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(config, true),
+      body: JSON.stringify(params),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    user?: AuthUser;
+    authToken?: string;
+    revokedSecondaryUserKey?: string;
+    error?: string;
+  };
+  if (!response.ok || !data.user || !data.authToken) {
+    throw new Error(data.error || 'Einmal-Code ungültig oder abgelaufen.');
+  }
+  return {
+    user: data.user,
+    authToken: data.authToken,
+    revokedSecondaryUserKey: data.revokedSecondaryUserKey,
+    runtime,
+  };
+}
+
+export async function fetchRecoveryInboxRemote(
+  config: DualBackendConfig
+): Promise<{
+  messages: RecoveryInboxMessage[];
+  runtime: RuntimeTarget;
+  autoLoggedOut?: boolean;
+  message?: string;
+}> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/auth/recovery/inbox',
+    {
+      method: 'GET',
+      headers: buildAuthHeaders(config, false),
+    },
+    config
+  );
+  const data = (await response.json().catch(() => ({}))) as {
+    messages?: RecoveryInboxMessage[];
+    code?: string;
+    error?: string;
+  };
+  if (response.status === 401 && data.code === 'RECOVERY_AUTO_LOGOUT') {
+    return {
+      messages: [],
+      runtime,
+      autoLoggedOut: true,
+      message: data.error,
+    };
+  }
+  if (!response.ok) {
+    throw new Error(data.error || 'Recovery-Postfach konnte nicht geladen werden.');
+  }
+  return {
+    messages: Array.isArray(data.messages) ? data.messages : [],
+    runtime,
+  };
+}
+
+export async function dismissRecoveryInboxMessageRemote(
+  messageId: string,
+  config: DualBackendConfig
+): Promise<{ messages: RecoveryInboxMessage[]; runtime: RuntimeTarget }> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/auth/recovery/inbox/dismiss',
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(config, true),
+      body: JSON.stringify({ messageId }),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    messages?: RecoveryInboxMessage[];
+    error?: string;
+  };
+  if (!response.ok) {
+    throw new Error(data.error || 'Nachricht konnte nicht entfernt werden.');
+  }
+  return {
+    messages: Array.isArray(data.messages) ? data.messages : [],
+    runtime,
+  };
+}
+
+export async function updateAccountPasswordRemote(
+  params: {
+    target?: 'self' | 'partner';
+    newPassword: string;
+    otherAccountPassword?: string;
+  },
+  config: DualBackendConfig
+): Promise<{ user: AuthUser; vault: AccountVaultInfo; runtime: RuntimeTarget }> {
+  const { response, runtime } = await fetchWithDualFailover(
+    '/api/auth/password/update',
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(config, true),
+      body: JSON.stringify(params),
+    },
+    config
+  );
+  const data = (await response.json()) as {
+    user?: AuthUser;
+    vault?: AccountVaultInfo;
+    error?: string;
+  };
+  if (!response.ok || !data.user || !data.vault) {
+    throw new Error(data.error || 'Passwort konnte nicht geändert werden.');
+  }
+  return { user: data.user, vault: data.vault, runtime };
 }
 
 export async function fetchBlockchainLedger(

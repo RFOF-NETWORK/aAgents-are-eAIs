@@ -295,6 +295,17 @@ export interface ChainLedgerStatus {
   peerNetworkSummary?: Record<ChainNetworkId, ChainNetworkStatusOverview>;
 }
 
+export interface RecoveryInboxMessage {
+  id: string;
+  fromUserKey: string;
+  fromDisplayName: string;
+  code: string;
+  createdAt: string;
+  expiresAt: string;
+  used: boolean;
+  usedAt?: string;
+}
+
 export interface AuthUser {
   userKey: string;
   username: string;
@@ -308,6 +319,33 @@ export interface AuthUser {
   authMethod?: 'password' | 'wallet' | 'dual';
   agentDomain?: string;
   createdAt: string;
+  recoveryAccountKey?: string;
+  recoveryUsername?: string;
+  recoveryDisplayName?: string;
+  recoverySetupCompleted?: boolean;
+  reservedRecoveryUsername?: string;
+  isRecoveryAccount?: boolean;
+  recoveryForUserKey?: string;
+  recoveryForUsername?: string;
+  needsPasswordReset?: boolean;
+}
+
+export type PasswordCodeKind = 'ownmanuellcode' | 'einmalcode';
+
+export interface PasswordHistoryEntryView {
+  id: string;
+  password: string;
+  codeKind: PasswordCodeKind;
+  usedFrom: string;
+  usedUntil?: string;
+  status: 'active' | 'retired';
+  source:
+    | 'register'
+    | 'login-backfill'
+    | 'recovery-setup'
+    | 'password-change'
+    | 'recovery-otp'
+    | 'link';
 }
 
 export interface AccountVaultInfo {
@@ -315,12 +353,29 @@ export interface AccountVaultInfo {
   username: string;
   displayName: string;
   hasPassword: boolean;
+  ownPassword?: string;
+  ownPasswordHistory?: PasswordHistoryEntryView[];
   hasWallet: boolean;
   walletAddress?: string;
   recoveryPhrase?: string;
   pqcStrategy: PqcStrategyId;
   authMethod: 'password' | 'wallet' | 'dual';
   agentDomain?: string;
+  recoveryUsername?: string;
+  recoveryDisplayName?: string;
+  reservedRecoveryUsername?: string;
+  isRecoveryAccount?: boolean;
+  recoveryForUsername?: string;
+  requiresOtherAccountPassword?: boolean;
+  partnerAccount?: {
+    userKey: string;
+    username: string;
+    displayName: string;
+    role: 'primary' | 'recovery';
+    hasPassword: boolean;
+    password?: string;
+    passwordHistory?: PasswordHistoryEntryView[];
+  };
 }
 
 export interface OAuthAppClient {

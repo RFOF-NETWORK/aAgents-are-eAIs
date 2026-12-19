@@ -21,6 +21,7 @@ import type {
   AccountVaultInfo,
   AuthUser,
   ChainLedgerStatus,
+  PasswordHistoryEntryView,
   PqcStrategyId,
   SavedSettingSecret,
 } from '../types/scanner';
@@ -38,13 +39,20 @@ interface SettingsViewProps {
     mode: 'credentials' | 'wallet';
     username?: string;
     password?: string;
+    otherAccountPassword?: string;
     walletAddress?: string;
     phrase?: string;
     generateSystemWallet?: boolean;
   }) => Promise<void>;
+  onUpdatePassword: (params: {
+    target?: 'self' | 'partner';
+    newPassword: string;
+    otherAccountPassword?: string;
+  }) => Promise<void>;
   onSelectPqcStrategy: (strategy: PqcStrategyId) => Promise<void>;
   onAnchorSettingsToChain: () => Promise<void>;
   onStartTutorial: () => void;
+  onOpenRecoverySetup: () => void;
   onRequireLogin: () => void;
 }
 
@@ -74,6 +82,54 @@ function sourceLabel(src: SavedSettingSecret['source']): string {
   }
 }
 
+function formatDateTimeDe(iso?: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString('de-DE', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function formatDurationDe(fromIso: string, untilIso?: string): string {
+  const start = Date.parse(fromIso);
+  const end = untilIso ? Date.parse(untilIso) : Date.now();
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return '—';
+  const secs = Math.floor((end - start) / 1000);
+  if (secs < 60) return `${Math.max(1, secs)} Sek.`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins} Min.`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) {
+    const remMins = mins % 60;
+    return remMins > 0 ? `${hours} Std. ${remMins} Min.` : `${hours} Std.`;
+  }
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours > 0 ? `${days} Tg. ${remHours} Std.` : `${days} Tage`;
+}
+
+function passwordHistorySourceLabel(src: PasswordHistoryEntryView['source']): string {
+  switch (src) {
+    case 'register':
+      return 'Erstellung';
+    case 'recovery-setup':
+      return 'Zweit-Account';
+    case 'password-change':
+      return 'Geändert (Settings)';
+    case 'recovery-otp':
+      return 'Einmal-Code';
+    case 'link':
+      return 'Verknüpft';
+    case 'login-backfill':
+      return 'Bestands-Passwort';
+  }
+}
+
 export function SettingsView({
   authUser,
   accountVault,
@@ -84,9 +140,11 @@ export function SettingsView({
   onDeleteSecret,
   onSnapshotGeneratedConfig,
   onLinkIdentity,
+  onUpdatePassword,
   onSelectPqcStrategy,
   onAnchorSettingsToChain,
   onStartTutorial,
+  onOpenRecoverySetup,
   onRequireLogin,
 }: SettingsViewProps) {
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
@@ -97,12 +155,23 @@ export function SettingsView({
 
   // Identity & Wallet Vault local controls
   const [revealPhrase, setRevealPhrase] = useState(false);
+  const [revealOwnPassword, setRevealOwnPassword] = useState(false);
+  const [revealPartnerPassword, setRevealPartnerPassword] = useState(false);
+  const [revealedHistoryIds, setRevealedHistoryIds] = useState<Record<string, boolean>>({});
+  const [showOwnHistory, setShowOwnHistory] = useState(false);
+  const [showPartnerHistory, setShowPartnerHistory] = useState(false);
+  const [ownHistoryFilter, setOwnHistoryFilter] = useState<'all' | 'ownmanuellcode' | 'einmalcode'>('all');
+  const [partnerHistoryFilter, setPartnerHistoryFilter] = useState<'all' | 'ownmanuellcode' | 'einmalcode'>('all');
   const [copiedField, setCopiedField] = useState<string | null>(null);
+  const [pwTarget, setPwTarget] = useState<'self' | 'partner'>('self');
+  const [pwOtherVerify, setPwOtherVerify] = useState('');
+  const [pwNewValue, setPwNewValue] = useState('');
   const [credUsername, setCredUsername] = useState('');
   const [credPassword, setCredPassword] = useState('');
   const [walletAddrInput, setWalletAddrInput] = useState('');
   const [walletPhraseInput, setWalletPhraseInput] = useState('');
   const [vaultFeedback, setVaultFeedback] = useState<string | null>(null);
+  const [vaultFeedbackError, setVaultFeedbackError] = useState(false);
   const [vaultBusy, setVaultBusy] = useState(false);
 
   const toggleReveal = (id: string) => {
@@ -119,6 +188,153 @@ export function SettingsView({
     await navigator.clipboard.writeText(text);
     setCopiedField(field);
     setTimeout(() => setCopiedField(null), 1600);
+  };
+
+  const renderHistoryPanel = (opts: {
+    entries: PasswordHistoryEntryView[];
+    label: string;
+    isOpen: boolean;
+    onToggle: () => void;
+    filter: 'all' | 'ownmanuellcode' | 'einmalcode';
+    onChangeFilter: (next: 'all' | 'ownmanuellcode' | 'einmalcode') => void;
+    accent: 'slate' | 'blue';
+  }) => {
+    const manualCount = opts.entries.filter((e) => e.codeKind !== 'einmalcode').length;
+    const otpCount = opts.entries.filter((e) => e.codeKind === 'einmalcode').length;
+    const filtered = opts.entries.filter((e) =>
+      opts.filter === 'all'
+        ? true
+        : opts.filter === 'einmalcode'
+        ? e.codeKind === 'einmalcode'
+        : e.codeKind !== 'einmalcode'
+    );
+    const borderCls = opts.accent === 'blue' ? 'border-blue-200/80' : 'border-slate-200/80';
+    const toggleCls = opts.accent === 'blue' ? 'text-blue-800' : 'text-blue-700';
+
+    return (
+      <div className={`pt-2 border-t ${borderCls} space-y-2`}>
+        <button
+          type="button"
+          onClick={opts.onToggle}
+          className={`text-[11px] font-medium ${toggleCls} hover:underline cursor-pointer`}
+        >
+          {opts.isOpen
+            ? 'Passwort-Verlauf ausblenden'
+            : `${opts.label} (${opts.entries.length} ${
+                opts.entries.length === 1 ? 'Eintrag' : 'Einträge'
+              }: ${manualCount} OwnManuellCode · ${otpCount} Einmalcode)`}
+        </button>
+
+        {opts.isOpen && (
+          <div className="space-y-2">
+            <div className="inline-flex flex-wrap items-center gap-1 p-0.5 bg-slate-100 rounded-md">
+              {(
+                [
+                  { id: 'all', text: `Alle (${opts.entries.length})` },
+                  { id: 'ownmanuellcode', text: `OwnManuellCode (${manualCount})` },
+                  { id: 'einmalcode', text: `Einmalcode (${otpCount})` },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => opts.onChangeFilter(tab.id)}
+                  className={`px-2 py-1 text-[11px] font-medium rounded whitespace-nowrap shrink-0 cursor-pointer ${
+                    opts.filter === tab.id
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {tab.text}
+                </button>
+              ))}
+            </div>
+
+            {filtered.length === 0 ? (
+              <div className="text-[11px] text-slate-500 py-1.5">
+                Keine Einträge für diesen Filter vorhanden.
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {filtered.map((entry) => {
+                  const isRev = Boolean(revealedHistoryIds[entry.id]);
+                  const isOtp = entry.codeKind === 'einmalcode';
+                  return (
+                    <div
+                      key={entry.id}
+                      className={`p-2.5 bg-white border rounded-md space-y-1 ${
+                        isOtp ? 'border-amber-200' : borderCls
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`font-semibold ${
+                              isOtp ? 'text-amber-800' : 'text-slate-900'
+                            }`}
+                          >
+                            {isOtp ? 'Einmalcode' : 'OwnManuellCode'}
+                          </span>
+                          <span className="text-slate-400" aria-hidden="true">·</span>
+                          <span
+                            className={`font-medium ${
+                              entry.status === 'active' ? 'text-emerald-700' : 'text-slate-600'
+                            }`}
+                          >
+                            {entry.status === 'active' ? 'Aktiv' : 'Ehemals genutzt'}
+                          </span>
+                          <span className="text-slate-400" aria-hidden="true">·</span>
+                          <span className="text-slate-500">
+                            {isOtp ? 'Passwort vergessen (OTP)' : passwordHistorySourceLabel(entry.source)}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setRevealedHistoryIds((prev) => ({
+                                ...prev,
+                                [entry.id]: !prev[entry.id],
+                              }))
+                            }
+                            className="inline-flex items-center gap-1 text-slate-700 hover:text-slate-900 cursor-pointer"
+                          >
+                            {isRev ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                            <span>{isRev ? 'Verbergen' : 'Anzeigen'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyText(`h-${entry.id}`, entry.password)}
+                            className="inline-flex items-center gap-1 text-blue-700 hover:underline cursor-pointer"
+                          >
+                            {copiedField === `h-${entry.id}` ? (
+                              <Check className="w-3 h-3" />
+                            ) : (
+                              <Copy className="w-3 h-3" />
+                            )}
+                            <span>{copiedField === `h-${entry.id}` ? 'Kopiert' : 'Kopieren'}</span>
+                          </button>
+                        </div>
+                      </div>
+                      <div className="font-mono text-xs font-semibold text-slate-900 break-all">
+                        {isRev ? entry.password : '••••••••••••'}
+                      </div>
+                      <div className="text-[11px] text-slate-500 tabular-nums">
+                        Ab {formatDateTimeDe(entry.usedFrom)}{' '}
+                        {entry.usedUntil
+                          ? `bis ${formatDateTimeDe(entry.usedUntil)}`
+                          : 'bis heute (aktiv)'}{' '}
+                        · Dauer: {formatDurationDe(entry.usedFrom, entry.usedUntil)}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
   };
 
   const handleAddManual = (e: React.FormEvent) => {
@@ -217,70 +433,267 @@ export function SettingsView({
             </span>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-            <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
-              <div className="text-slate-500">Aktueller Benutzername</div>
-              <div className="mt-1 font-mono font-semibold text-slate-900">
-                {accountVault?.displayName || authUser.displayName}
+          <div className="space-y-3 text-xs">
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5">
+              <div className="flex items-center justify-between gap-2 text-slate-500">
+                <span>Eigenes Konto: {accountVault?.displayName || authUser.displayName}</span>
+                {accountVault?.ownPassword && (
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setRevealOwnPassword((p) => !p)}
+                      className="inline-flex items-center gap-1 text-slate-700 hover:text-slate-900 cursor-pointer"
+                    >
+                      {revealOwnPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      <span>{revealOwnPassword ? 'Verbergen' : 'Anzeigen'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleCopyText('ownPw', accountVault.ownPassword || '')
+                      }
+                      className="inline-flex items-center gap-1 text-blue-700 hover:underline cursor-pointer"
+                    >
+                      {copiedField === 'ownPw' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      <span>{copiedField === 'ownPw' ? 'Kopiert' : 'Kopieren'}</span>
+                    </button>
+                  </div>
+                )}
               </div>
-            </div>
-            <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
-              <div className="text-slate-500">Passwort-Tresor</div>
-              <div className="mt-1 font-mono font-semibold text-slate-900">
-                {authUser.hasPassword ? '•••••••••••• (Gesetzt)' : 'Nicht konfiguriert'}
+              <div className="font-mono font-semibold text-slate-900 break-all">
+                {accountVault?.ownPassword
+                  ? revealOwnPassword
+                    ? accountVault.ownPassword
+                    : '••••••••••••'
+                  : authUser.hasPassword
+                  ? '•••••••••••• (Nach nächstem Passwort-Login sichtbar)'
+                  : 'Nicht konfiguriert'}
               </div>
+
+              {accountVault?.ownPasswordHistory &&
+                accountVault.ownPasswordHistory.length > 0 &&
+                renderHistoryPanel({
+                  entries: accountVault.ownPasswordHistory,
+                  label: 'Passwort-Verlauf anzeigen',
+                  isOpen: showOwnHistory,
+                  onToggle: () => setShowOwnHistory((v) => !v),
+                  filter: ownHistoryFilter,
+                  onChangeFilter: setOwnHistoryFilter,
+                  accent: 'slate',
+                })}
             </div>
+
+            {accountVault?.partnerAccount && (
+              <div className="p-3 bg-blue-50/60 border border-blue-200 rounded-lg space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-blue-900">
+                  <span className="font-medium">
+                    Verknüpfter {accountVault.partnerAccount.role === 'recovery' ? 'Zweit-Account' : 'Haupt-Account'}:{' '}
+                    <strong>{accountVault.partnerAccount.displayName}</strong>
+                  </span>
+                  {accountVault.partnerAccount.password && (
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setRevealPartnerPassword((p) => !p)}
+                        className="inline-flex items-center gap-1 text-slate-700 hover:text-slate-900 cursor-pointer"
+                      >
+                        {revealPartnerPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        <span>{revealPartnerPassword ? 'Verbergen' : 'Anzeigen'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleCopyText(
+                            'partnerPw',
+                            accountVault.partnerAccount?.password || ''
+                          )
+                        }
+                        className="inline-flex items-center gap-1 text-blue-700 hover:underline cursor-pointer"
+                      >
+                        {copiedField === 'partnerPw' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                        <span>{copiedField === 'partnerPw' ? 'Kopiert' : 'Kopieren'}</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+                <div className="font-mono font-semibold text-slate-900 break-all">
+                  {accountVault.partnerAccount.password
+                    ? revealPartnerPassword
+                      ? accountVault.partnerAccount.password
+                      : '••••••••••••'
+                    : accountVault.partnerAccount.hasPassword
+                    ? '•••••••••••• (Nach Login im Partner-Account sichtbar)'
+                    : 'Noch kein Passwort gesetzt'}
+                </div>
+
+                {accountVault.partnerAccount.passwordHistory &&
+                  accountVault.partnerAccount.passwordHistory.length > 0 &&
+                  renderHistoryPanel({
+                    entries: accountVault.partnerAccount.passwordHistory,
+                    label: `Passwort-Verlauf von ${accountVault.partnerAccount.displayName}`,
+                    isOpen: showPartnerHistory,
+                    onToggle: () => setShowPartnerHistory((v) => !v),
+                    filter: partnerHistoryFilter,
+                    onChangeFilter: setPartnerHistoryFilter,
+                    accent: 'blue',
+                  })}
+              </div>
+            )}
           </div>
 
-          <div className="space-y-2 pt-1">
-            <div className="text-xs font-medium text-slate-700">
-              {authUser.hasPassword
-                ? 'Benutzername oder Passwort aktualisieren'
-                : 'Benutzername & Passwort zu deinem Wallet-Konto anlegen'}
+          {authUser.hasPassword ? (
+            <div className="space-y-2.5 pt-2 border-t border-slate-100">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-medium text-slate-800">
+                  Passwort ändern (Gegenkonto-Bestätigung erforderlich)
+                </div>
+                {accountVault?.partnerAccount && (
+                  <div className="inline-flex items-center gap-1 p-0.5 bg-slate-100 rounded-md">
+                    <button
+                      type="button"
+                      onClick={() => setPwTarget('self')}
+                      className={`px-2 py-1 text-[11px] font-medium rounded cursor-pointer whitespace-nowrap shrink-0 ${
+                        pwTarget === 'self'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {authUser.displayName}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPwTarget('partner')}
+                      className={`px-2 py-1 text-[11px] font-medium rounded cursor-pointer whitespace-nowrap shrink-0 ${
+                        pwTarget === 'partner'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {accountVault.partnerAccount.displayName}
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  type="password"
+                  value={pwOtherVerify}
+                  onChange={(e) => setPwOtherVerify(e.target.value)}
+                  placeholder={
+                    accountVault?.partnerAccount
+                      ? `Passwort von ${
+                          pwTarget === 'partner'
+                            ? authUser.displayName
+                            : accountVault.partnerAccount.displayName
+                        } eingeben`
+                      : 'Aktuelles Passwort eingeben'
+                  }
+                  autoComplete="current-password"
+                  className="px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
+                />
+                <input
+                  type="password"
+                  value={pwNewValue}
+                  onChange={(e) => setPwNewValue(e.target.value)}
+                  placeholder={`Neues Passwort für ${
+                    pwTarget === 'partner' && accountVault?.partnerAccount
+                      ? accountVault.partnerAccount.displayName
+                      : authUser.displayName
+                  } (mind. 8 Zeichen)`}
+                  autoComplete="new-password"
+                  className="px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
+                />
+              </div>
+
+              <button
+                type="button"
+                disabled={vaultBusy || !pwOtherVerify || pwNewValue.length < 8}
+                onClick={async () => {
+                  setVaultBusy(true);
+                  setVaultFeedback(null);
+                  try {
+                    await onUpdatePassword({
+                      target: pwTarget,
+                      newPassword: pwNewValue,
+                      otherAccountPassword: pwOtherVerify,
+                    });
+                    setPwOtherVerify('');
+                    setPwNewValue('');
+                    setVaultFeedbackError(false);
+                    setVaultFeedback(
+                      `Passwort von ${
+                        pwTarget === 'partner' && accountVault?.partnerAccount
+                          ? accountVault.partnerAccount.displayName
+                          : authUser.displayName
+                      } wurde nach Bestätigung aktualisiert und verschlüsselt im Tresor gespeichert.`
+                    );
+                  } catch (err) {
+                    setVaultFeedbackError(true);
+                    setVaultFeedback(
+                      err instanceof Error ? err.message : 'Passwort konnte nicht geändert werden.'
+                    );
+                  } finally {
+                    setVaultBusy(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+              >
+                <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Passwort sicher aktualisieren</span>
+              </button>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <input
-                type="text"
-                value={credUsername}
-                onChange={(e) => setCredUsername(e.target.value)}
-                placeholder={authUser.username || 'Neuer Nutzername...'}
-                className="px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
-              />
-              <input
-                type="password"
-                value={credPassword}
-                onChange={(e) => setCredPassword(e.target.value)}
-                placeholder="Neues Passwort (mind. 8 Zeichen)"
-                className="px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
-              />
+          ) : (
+            <div className="space-y-2 pt-1">
+              <div className="text-xs font-medium text-slate-700">
+                Benutzername &amp; Passwort zu deinem Wallet-Konto anlegen
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  value={credUsername}
+                  onChange={(e) => setCredUsername(e.target.value)}
+                  placeholder={authUser.username || 'Neuer Nutzername...'}
+                  className="px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
+                />
+                <input
+                  type="password"
+                  value={credPassword}
+                  onChange={(e) => setCredPassword(e.target.value)}
+                  placeholder="Neues Passwort (mind. 8 Zeichen)"
+                  className="px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
+                />
+              </div>
+              <button
+                type="button"
+                disabled={vaultBusy || !credUsername.trim() || credPassword.length < 8}
+                onClick={async () => {
+                  setVaultBusy(true);
+                  setVaultFeedback(null);
+                  try {
+                    await onLinkIdentity({
+                      mode: 'credentials',
+                      username: credUsername.trim(),
+                      password: credPassword,
+                    });
+                    setCredUsername('');
+                    setCredPassword('');
+                    setVaultFeedbackError(false);
+                    setVaultFeedback('Benutzername & Passwort gespeichert und auf der Blockchain verknüpft.');
+                  } catch (err) {
+                    setVaultFeedbackError(true);
+                    setVaultFeedback(err instanceof Error ? err.message : 'Speichern fehlgeschlagen.');
+                  } finally {
+                    setVaultBusy(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+              >
+                <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Benutzername &amp; Passwort anlegen</span>
+              </button>
             </div>
-            <button
-              type="button"
-              disabled={vaultBusy || !credUsername.trim() || credPassword.length < 8}
-              onClick={async () => {
-                setVaultBusy(true);
-                setVaultFeedback(null);
-                try {
-                  await onLinkIdentity({
-                    mode: 'credentials',
-                    username: credUsername.trim(),
-                    password: credPassword,
-                  });
-                  setCredUsername('');
-                  setCredPassword('');
-                  setVaultFeedback('Benutzername & Passwort gespeichert und auf der Blockchain verknüpft.');
-                } catch (err) {
-                  setVaultFeedback(err instanceof Error ? err.message : 'Speichern fehlgeschlagen.');
-                } finally {
-                  setVaultBusy(false);
-                }
-              }}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
-            >
-              <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>{authUser.hasPassword ? 'Zugangsdaten aktualisieren' : 'Benutzername & Passwort anlegen'}</span>
-            </button>
-          </div>
+          )}
         </section>
 
         {/* Crypto Wallet & Recovery Phrase Card */}
@@ -367,8 +780,10 @@ export function SettingsView({
                   setVaultFeedback(null);
                   try {
                     await onLinkIdentity({ mode: 'wallet', generateSystemWallet: true });
+                    setVaultFeedbackError(false);
                     setVaultFeedback('System-Wallet & 12-Wort-Phrase wurden generiert und gespeichert.');
                   } catch (err) {
+                    setVaultFeedbackError(true);
                     setVaultFeedback(err instanceof Error ? err.message : 'Fehler beim Anlegen.');
                   } finally {
                     setVaultBusy(false);
@@ -411,8 +826,10 @@ export function SettingsView({
                     });
                     setWalletAddrInput('');
                     setWalletPhraseInput('');
+                    setVaultFeedbackError(false);
                     setVaultFeedback('Bestehende Wallet & Phrase wurden mit deinem Konto verknüpft.');
                   } catch (err) {
+                    setVaultFeedbackError(true);
                     setVaultFeedback(err instanceof Error ? err.message : 'Verknüpfung fehlgeschlagen.');
                   } finally {
                     setVaultBusy(false);
@@ -428,10 +845,52 @@ export function SettingsView({
       </div>
 
       {vaultFeedback && (
-        <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs font-medium text-emerald-800">
+        <div
+          className={`p-3 rounded-lg text-xs font-medium border ${
+            vaultFeedbackError
+              ? 'bg-rose-50 border-rose-200 text-rose-800'
+              : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+          }`}
+        >
           {vaultFeedback}
         </div>
       )}
+
+      {/* SECTION A2: Zweit-Account & Notfall-Wiederherstellung */}
+      <section className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+            <ShieldCheck className="w-4 h-4 text-blue-700" aria-hidden="true" />
+            <span>Zweit-Account &amp; Einmal-Code-Wiederherstellung</span>
+          </div>
+          <p className="text-xs text-slate-600 leading-relaxed max-w-2xl">
+            {authUser.isRecoveryAccount
+              ? `Dieses Konto (${authUser.displayName}) ist der Wiederherstellungs-Zweit-Account für @${authUser.recoveryForUsername || 'dein Hauptkonto'}. Einmal-Codes erscheinen oben im Recovery-Postfach.`
+              : authUser.recoveryDisplayName
+              ? `Aktiv verknüpft mit ${authUser.recoveryDisplayName}. Falls du dein Passwort vergisst, wird ein 8-stelliger Einmal-Code dorthin gesendet.`
+              : authUser.reservedRecoveryUsername
+              ? `Für ${authUser.displayName} ist @${authUser.reservedRecoveryUsername} fest reserviert und wartet auf Erstellung.`
+              : 'Richte einen Zweit-Account mit einem eigenen Passwort ein, damit du dich im Notfall per Einmal-Code anmelden kannst.'}
+          </p>
+        </div>
+
+        {!authUser.isRecoveryAccount && (
+          <button
+            type="button"
+            onClick={onOpenRecoverySetup}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>
+              {authUser.recoveryDisplayName
+                ? 'Zweit-Account ändern'
+                : authUser.reservedRecoveryUsername
+                ? `@${authUser.reservedRecoveryUsername} anlegen`
+                : 'Zweit-Account einrichten'}
+            </span>
+          </button>
+        )}
+      </section>
 
       {/* SECTION B: Post-Quantum Coding Strategies & Blockchain Persistence */}
       <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">

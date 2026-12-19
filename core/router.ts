@@ -34,10 +34,12 @@ import { getEnv } from './env.ts';
 import {
   appendBlockchainBlock,
   deployAgentToStore,
+  dismissRecoveryInboxMessage,
   getAccountVault,
   getAuthPersistenceMode,
   getChainLedgerStatus,
   getPublicStoreCatalog,
+  getRecoveryInboxMessages,
   getUserWorkspace,
   issueAuthBearerToken,
   linkAccountIdentity,
@@ -46,10 +48,14 @@ import {
   registerUserAccount,
   registerWalletAccount,
   removeAgentFromStore,
+  requestPasswordRecoveryCode,
   revokeAuthToken,
   saveUserWorkspace,
+  setupRecoveryAccount,
+  updateAccountPassword,
   updateAccountPqcStrategy,
   verifyAuthBearerToken,
+  verifyPasswordRecoveryCode,
 } from './authStore.ts';
 import {
   appendDocumentationRevision,
@@ -679,6 +685,10 @@ export async function handleApiRequest(
           mode,
           username: typeof body.username === 'string' ? body.username : undefined,
           password: typeof body.password === 'string' ? body.password : undefined,
+          otherAccountPassword:
+            typeof (body as { otherAccountPassword?: unknown }).otherAccountPassword === 'string'
+              ? (body as { otherAccountPassword: string }).otherAccountPassword
+              : undefined,
           walletAddress: typeof body.walletAddress === 'string' ? body.walletAddress : undefined,
           phrase: typeof body.phrase === 'string' ? body.phrase : undefined,
           generateSystemWallet: Boolean(body.generateSystemWallet),
@@ -751,7 +761,14 @@ export async function handleApiRequest(
     );
     if (!verified.valid || !verified.user) {
       return jsonResponse(
-        { authenticated: false, error: 'Nicht angemeldet.' },
+        {
+          authenticated: false,
+          code: verified.reason,
+          error:
+            verified.reason === 'RECOVERY_AUTO_LOGOUT'
+              ? 'Dein Zweit-Account wurde automatisch abgemeldet, da dein Haupt-Account mit dem Einmal-Code angemeldet wurde.'
+              : 'Nicht angemeldet.',
+        },
         401,
         baseHeaders
       );
@@ -767,6 +784,202 @@ export async function handleApiRequest(
       200,
       baseHeaders
     );
+  }
+
+  if (request.method === 'POST' && pathname === '/api/auth/recovery/setup') {
+    const verified = await verifyAuthBearerToken(
+      extractAuthBearerToken(request),
+      context.runtimeEnv
+    );
+    if (!verified.valid || !verified.user) {
+      return jsonResponse(
+        {
+          error: 'Anmeldung erforderlich zum Einrichten des Zweit-Accounts.',
+          code: verified.reason,
+        },
+        401,
+        baseHeaders
+      );
+    }
+    try {
+      const body = (await request.json().catch(() => ({}))) as {
+        mode?: unknown;
+        username?: unknown;
+        password?: unknown;
+      };
+      const mode = body.mode === 'link' ? 'link' : 'create';
+      const username = typeof body.username === 'string' ? body.username : '';
+      const password = typeof body.password === 'string' ? body.password : '';
+      const res = await setupRecoveryAccount(
+        verified.user.userKey,
+        { mode, username, password },
+        context.runtimeEnv
+      );
+      return jsonResponse(
+        {
+          user: res.user,
+          recoveryAccount: res.recoveryAccount,
+          runtime: context.runtime,
+        },
+        200,
+        baseHeaders
+      );
+    } catch (err) {
+      const e = err as { statusCode?: number; message?: string };
+      return jsonResponse(
+        { error: e?.message || 'Zweit-Account konnte nicht eingerichtet werden.' },
+        e?.statusCode || 400,
+        baseHeaders
+      );
+    }
+  }
+
+  if (request.method === 'POST' && pathname === '/api/auth/recovery/request') {
+    try {
+      const body = (await request.json().catch(() => ({}))) as { username?: unknown };
+      if (typeof body.username !== 'string' || !body.username.trim()) {
+        return jsonResponse(
+          { error: 'Bitte gib den Nutzernamen deines Hauptkontos ein.' },
+          400,
+          baseHeaders
+        );
+      }
+      const res = await requestPasswordRecoveryCode(body.username, context.runtimeEnv);
+      return jsonResponse({ ...res, runtime: context.runtime }, 200, baseHeaders);
+    } catch (err) {
+      const e = err as { statusCode?: number; message?: string };
+      return jsonResponse(
+        { error: e?.message || 'Einmal-Code konnte nicht angefordert werden.' },
+        e?.statusCode || 400,
+        baseHeaders
+      );
+    }
+  }
+
+  if (request.method === 'POST' && pathname === '/api/auth/recovery/verify') {
+    try {
+      const body = (await request.json().catch(() => ({}))) as {
+        username?: unknown;
+        code?: unknown;
+        newPassword?: unknown;
+      };
+      if (typeof body.username !== 'string' || typeof body.code !== 'string') {
+        return jsonResponse(
+          { error: 'Nutzername und Einmal-Code sind erforderlich.' },
+          400,
+          baseHeaders
+        );
+      }
+      const res = await verifyPasswordRecoveryCode(
+        {
+          username: body.username,
+          code: body.code,
+          newPassword: typeof body.newPassword === 'string' ? body.newPassword : undefined,
+        },
+        context.runtimeEnv
+      );
+      return jsonResponse(
+        {
+          user: res.user,
+          authToken: res.token,
+          expiresAt: res.expiresAt,
+          revokedSecondaryUserKey: res.revokedSecondaryUserKey,
+          runtime: context.runtime,
+          authStoreMode: getAuthPersistenceMode(context.runtimeEnv),
+        },
+        200,
+        baseHeaders
+      );
+    } catch (err) {
+      const e = err as { statusCode?: number; message?: string };
+      return jsonResponse(
+        { error: e?.message || 'Einmal-Code ungültig oder abgelaufen.' },
+        e?.statusCode || 401,
+        baseHeaders
+      );
+    }
+  }
+
+  if (request.method === 'GET' && pathname === '/api/auth/recovery/inbox') {
+    const verified = await verifyAuthBearerToken(
+      extractAuthBearerToken(request),
+      context.runtimeEnv
+    );
+    if (!verified.valid || !verified.user) {
+      return jsonResponse(
+        {
+          code: verified.reason,
+          error:
+            verified.reason === 'RECOVERY_AUTO_LOGOUT'
+              ? 'Dein Zweit-Account wurde automatisch abgemeldet, da dein Haupt-Account mit dem Einmal-Code angemeldet wurde.'
+              : 'Anmeldung erforderlich.',
+        },
+        401,
+        baseHeaders
+      );
+    }
+    const messages = await getRecoveryInboxMessages(verified.user.userKey, context.runtimeEnv);
+    return jsonResponse({ messages, runtime: context.runtime }, 200, baseHeaders);
+  }
+
+  if (request.method === 'POST' && pathname === '/api/auth/recovery/inbox/dismiss') {
+    const verified = await verifyAuthBearerToken(
+      extractAuthBearerToken(request),
+      context.runtimeEnv
+    );
+    if (!verified.valid || !verified.user) {
+      return jsonResponse({ code: verified.reason, error: 'Anmeldung erforderlich.' }, 401, baseHeaders);
+    }
+    const body = (await request.json().catch(() => ({}))) as { messageId?: unknown };
+    if (typeof body.messageId !== 'string' || !body.messageId.trim()) {
+      return jsonResponse({ error: 'messageId erforderlich.' }, 400, baseHeaders);
+    }
+    await dismissRecoveryInboxMessage(verified.user.userKey, body.messageId, context.runtimeEnv);
+    const messages = await getRecoveryInboxMessages(verified.user.userKey, context.runtimeEnv);
+    return jsonResponse({ messages, runtime: context.runtime }, 200, baseHeaders);
+  }
+
+  if (request.method === 'POST' && pathname === '/api/auth/password/update') {
+    const verified = await verifyAuthBearerToken(
+      extractAuthBearerToken(request),
+      context.runtimeEnv
+    );
+    if (!verified.valid || !verified.user) {
+      return jsonResponse({ code: verified.reason, error: 'Anmeldung erforderlich.' }, 401, baseHeaders);
+    }
+    try {
+      const body = (await request.json().catch(() => ({}))) as {
+        target?: unknown;
+        newPassword?: unknown;
+        otherAccountPassword?: unknown;
+      };
+      if (typeof body.newPassword !== 'string') {
+        return jsonResponse({ error: 'Neues Passwort erforderlich.' }, 400, baseHeaders);
+      }
+      const target = body.target === 'partner' ? 'partner' : 'self';
+      const res = await updateAccountPassword(
+        verified.user.userKey,
+        {
+          target,
+          newPassword: body.newPassword,
+          otherAccountPassword:
+            typeof body.otherAccountPassword === 'string' ? body.otherAccountPassword : undefined,
+        },
+        context.runtimeEnv
+      );
+      return jsonResponse(
+        { user: res.user, vault: res.vault, runtime: context.runtime },
+        200,
+        { ...baseHeaders, 'Cache-Control': 'no-store' }
+      );
+    } catch (err) {
+      const e = err as { statusCode?: number; message?: string };
+      return jsonResponse(
+        { error: e?.message || 'Passwort konnte nicht aktualisiert werden.' },
+        e?.statusCode || 400,
+        baseHeaders
+      );
+    }
   }
 
   if (request.method === 'POST' && pathname === '/api/oauth/token') {
@@ -844,7 +1057,7 @@ export async function handleApiRequest(
           runtime: context.runtime,
         },
         200,
-        baseHeaders
+        { ...baseHeaders, 'Cache-Control': 'no-store' }
       );
     } catch (err) {
       const e = err as { statusCode?: number; message?: string };

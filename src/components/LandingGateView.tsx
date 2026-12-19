@@ -32,9 +32,17 @@ interface LandingGateViewProps {
     phrase?: string;
     generateSystemWallet?: boolean;
   }) => Promise<void>;
+  onRequestRecoveryCode: (username: string) => Promise<string>;
+  onVerifyRecoveryCode: (params: {
+    username: string;
+    code: string;
+    newPassword?: string;
+  }) => Promise<void>;
   onVerifyConnection: (targetMode: 'serverfull' | 'serverless') => Promise<string>;
   liveChainHeight: number;
   headerConnectMessage: string | null;
+  autoLogoutNotice: string | null;
+  onDismissAutoLogoutNotice: () => void;
   ecosystemStats: EcosystemPublicStats | null;
   ecosystemLoading: boolean;
   onRefreshEcosystemStats: () => void;
@@ -54,9 +62,13 @@ export function LandingGateView({
   onRegister,
   onWalletLogin,
   onWalletRegister,
+  onRequestRecoveryCode,
+  onVerifyRecoveryCode,
   onVerifyConnection,
   liveChainHeight,
   headerConnectMessage,
+  autoLogoutNotice,
+  onDismissAutoLogoutNotice,
   ecosystemStats,
   ecosystemLoading,
   onRefreshEcosystemStats,
@@ -73,6 +85,14 @@ export function LandingGateView({
 
   const [walletAddressInput, setWalletAddressInput] = useState('');
   const [walletPhraseInput, setWalletPhraseInput] = useState('');
+
+  const [recoveryActive, setRecoveryActive] = useState(false);
+  const [recoveryStage, setRecoveryStage] = useState<'request' | 'verify'>('request');
+  const [recoveryCodeInput, setRecoveryCodeInput] = useState('');
+  const [recoveryNewPassword, setRecoveryNewPassword] = useState('');
+  const [recoveryStatusMsg, setRecoveryStatusMsg] = useState<string | null>(null);
+  const [recoveryErrorMsg, setRecoveryErrorMsg] = useState<string | null>(null);
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
 
   const [isTestingConnect, setIsTestingConnect] = useState(false);
   const [connectMessage, setConnectMessage] = useState<string | null>(null);
@@ -91,6 +111,45 @@ export function LandingGateView({
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (recoveryActive && authKind === 'credentials' && authMode === 'login') {
+      setRecoveryErrorMsg(null);
+      if (recoveryStage === 'request') {
+        setRecoveryBusy(true);
+        try {
+          const msg = await onRequestRecoveryCode(username);
+          setRecoveryStatusMsg(msg);
+          setRecoveryStage('verify');
+        } catch (err) {
+          setRecoveryErrorMsg(
+            err instanceof Error ? err.message : 'Einmal-Code konnte nicht angefordert werden.'
+          );
+        } finally {
+          setRecoveryBusy(false);
+        }
+      } else {
+        setRecoveryBusy(true);
+        try {
+          await onVerifyRecoveryCode({
+            username,
+            code: recoveryCodeInput,
+            newPassword: recoveryNewPassword.trim() || undefined,
+          });
+          setRecoveryActive(false);
+          setRecoveryStage('request');
+          setRecoveryCodeInput('');
+          setRecoveryNewPassword('');
+          setRecoveryStatusMsg(null);
+        } catch (err) {
+          setRecoveryErrorMsg(
+            err instanceof Error ? err.message : 'Einmal-Code ungültig oder abgelaufen.'
+          );
+        } finally {
+          setRecoveryBusy(false);
+        }
+      }
+      return;
+    }
+
     if (authKind === 'credentials') {
       if (authMode === 'login') {
         await onLogin(username, password);
@@ -125,6 +184,22 @@ export function LandingGateView({
 
   return (
     <div className="space-y-16 pb-8">
+      {autoLogoutNotice && (
+        <div
+          role="status"
+          className="rounded-xl border border-amber-200 bg-amber-50 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950"
+        >
+          <span>{autoLogoutNotice}</span>
+          <button
+            type="button"
+            onClick={onDismissAutoLogoutNotice}
+            className="text-xs font-semibold text-amber-900 underline hover:text-amber-950 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Verstanden
+          </button>
+        </div>
+      )}
+
       {/* SECTION 1: Hero Gate (Only Login & Connect actions exposed) */}
       <section
         id="landing-overview"
@@ -417,6 +492,112 @@ export function LandingGateView({
               </div>
 
               {authKind === 'credentials' ? (
+                recoveryActive && authMode === 'login' ? (
+                  <div className="space-y-3 rounded-lg border border-blue-200 bg-blue-50/50 p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h4 className="text-xs font-semibold text-slate-900">
+                        {recoveryStage === 'request'
+                          ? 'Passwort vergessen — Einmal-Code an Zweit-Account senden'
+                          : 'Warte auf Einmal-Code aus deinem Zweit-Account'}
+                      </h4>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRecoveryActive(false);
+                          setRecoveryStage('request');
+                          setRecoveryErrorMsg(null);
+                          setRecoveryStatusMsg(null);
+                        }}
+                        className="text-xs font-medium text-blue-700 hover:underline cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        Zurück zum normalen Login
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label
+                          htmlFor="landing-recovery-username"
+                          className="block text-xs font-medium text-slate-700 mb-1"
+                        >
+                          Haupt-Account (z. B. RFOF-NETWORK)
+                        </label>
+                        <input
+                          id="landing-recovery-username"
+                          type="text"
+                          required
+                          minLength={3}
+                          maxLength={32}
+                          value={username}
+                          onChange={(e) => setUsername(e.target.value)}
+                          placeholder="RFOF-NETWORK"
+                          autoComplete="username"
+                          className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                        />
+                      </div>
+
+                      {recoveryStage === 'verify' && (
+                        <div>
+                          <label
+                            htmlFor="landing-recovery-code"
+                            className="block text-xs font-medium text-slate-700 mb-1"
+                          >
+                            Einmal-Code (8 Zeichen)
+                          </label>
+                          <input
+                            id="landing-recovery-code"
+                            type="text"
+                            required
+                            value={recoveryCodeInput}
+                            onChange={(e) => setRecoveryCodeInput(e.target.value.toUpperCase())}
+                            placeholder="XXXX-XXXX"
+                            className="w-full px-3 py-2 text-xs font-mono tracking-wider uppercase bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    {recoveryStage === 'verify' && (
+                      <div>
+                        <label
+                          htmlFor="landing-recovery-new-password"
+                          className="block text-xs font-medium text-slate-700 mb-1"
+                        >
+                          Direkt neues Passwort setzen (optional, mind. 8 Zeichen)
+                        </label>
+                        <input
+                          id="landing-recovery-new-password"
+                          type="password"
+                          minLength={8}
+                          maxLength={128}
+                          value={recoveryNewPassword}
+                          onChange={(e) => setRecoveryNewPassword(e.target.value)}
+                          placeholder="Leer lassen, um es nach dem Login zu ändern"
+                          autoComplete="new-password"
+                          className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                        />
+                      </div>
+                    )}
+
+                    {recoveryStatusMsg && (
+                      <p className="text-xs text-slate-700 leading-relaxed bg-white border border-blue-200 rounded-lg px-3 py-2">
+                        {recoveryStatusMsg}
+                      </p>
+                    )}
+
+                    {recoveryErrorMsg && (
+                      <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+                        {recoveryErrorMsg}
+                      </div>
+                    )}
+
+                    {recoveryStage === 'verify' && (
+                      <p className="text-[11px] text-slate-600 leading-relaxed">
+                        Tipp: Lass diesen Tab hier offen. Öffne einen neuen Browser-Tab, melde dich in deinem Zweit-Account an (für RFOF-NETWORK: <strong>@Satoramys</strong>), kopiere den Einmal-Code und füge ihn hier ein. Der Zweit-Account wird dabei automatisch ausgeloggt.
+                      </p>
+                    )}
+                  </div>
+                ) : (
                 <>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
@@ -441,12 +622,28 @@ export function LandingGateView({
                     </div>
 
                     <div>
-                      <label
-                        htmlFor="landing-password"
-                        className="block text-xs font-medium text-slate-700 mb-1"
-                      >
-                        Passwort (mind. 8 Zeichen)
-                      </label>
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <label
+                          htmlFor="landing-password"
+                          className="block text-xs font-medium text-slate-700"
+                        >
+                          Passwort (mind. 8 Zeichen)
+                        </label>
+                        {authMode === 'login' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRecoveryActive(true);
+                              setRecoveryStage('request');
+                              setRecoveryErrorMsg(null);
+                              setRecoveryStatusMsg(null);
+                            }}
+                            className="text-[11px] font-medium text-blue-700 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            Passwort vergessen?
+                          </button>
+                        )}
+                      </div>
                       <input
                         id="landing-password"
                         type="password"
@@ -463,19 +660,28 @@ export function LandingGateView({
                   </div>
 
                   {authMode === 'register' && (
-                    <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={createSystemWalletOnReg}
-                        onChange={(e) => setCreateSystemWalletOnReg(e.target.checked)}
-                        className="mt-0.5 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
-                      />
-                      <span>
-                        Systemseitige PQC-Krypto-Wallet &amp; 12-Wort-Recovery-Phrase automatisch miterstellen und sicher in den Settings ablegen
-                      </span>
-                    </label>
+                    <div className="space-y-2.5">
+                      {username.trim().replace(/^@+/, '').toLowerCase() === 'satoramys' && (
+                        <div className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-950 leading-relaxed">
+                          <strong>Admin-Ausnahme aktiv:</strong>{' '}
+                          <strong>@Satoramys</strong> wird einmalig direkt als Zweit-Account erstellt, mit deinem gewählten Passwort verschlüsselt im Haupt-Account <strong>@RFOF-NETWORK</strong> verknüpft und danach für alle anderen Registrierungen gesperrt. Wähle ein anderes Passwort als für @RFOF-NETWORK.
+                        </div>
+                      )}
+                      <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={createSystemWalletOnReg}
+                          onChange={(e) => setCreateSystemWalletOnReg(e.target.checked)}
+                          className="mt-0.5 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                        />
+                        <span>
+                          Systemseitige PQC-Krypto-Wallet &amp; 12-Wort-Recovery-Phrase automatisch miterstellen und sicher in den Settings ablegen
+                        </span>
+                      </label>
+                    </div>
                   )}
                 </>
+                )
               ) : (
                 <div className="space-y-3">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -522,7 +728,7 @@ export function LandingGateView({
                 </div>
               )}
 
-              {authError && (
+              {authError && !recoveryActive && (
                 <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
                   {authError}
                 </div>
@@ -531,7 +737,7 @@ export function LandingGateView({
               <div className="flex flex-wrap items-center gap-3">
                 <button
                   type="submit"
-                  disabled={authLoading}
+                  disabled={authLoading || recoveryBusy}
                   className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   {authMode === 'login' ? (
@@ -540,7 +746,13 @@ export function LandingGateView({
                     <UserPlus className="w-3.5 h-3.5" aria-hidden="true" />
                   )}
                   <span>
-                    {authLoading
+                    {recoveryActive && authKind === 'credentials' && authMode === 'login'
+                      ? recoveryBusy
+                        ? 'Bitte warten...'
+                        : recoveryStage === 'request'
+                        ? 'Einmal-Code an Zweit-Account senden'
+                        : 'Mit Einmal-Code einloggen'
+                      : authLoading
                       ? 'Authentifiziere...'
                       : authMode === 'login'
                       ? 'Jetzt anmelden & freischalten'
