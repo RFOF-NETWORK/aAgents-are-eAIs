@@ -19,6 +19,7 @@ import {
   verifyBlockchainLedger,
 } from '../../shared/pqcBlockchain';
 import { createStarterAAgentWorkspace } from '../../shared/secretVault';
+import { PUBLIC_GLOBAL_SNAPSHOT } from '../data/publicGlobalSnapshot';
 import type {
   AccountVaultInfo,
   AgentEntityType,
@@ -58,6 +59,8 @@ interface MirrorCachedGlobalState {
   stats: Partial<Record<ChainNetworkId, EcosystemPublicStats>>;
   governance?: GovernanceCatalogState;
   storeAgents?: StoreAgentApp[];
+  docs?: DocsLedgerState;
+  evolution?: SystemEvolutionState;
   topology?: Partial<Record<ChainNetworkId, DeterministicMultiLinkTopology>>;
   syncedAt?: string;
 }
@@ -148,17 +151,42 @@ function defaultStoreAgents(): StoreAgentApp[] {
   ];
 }
 
+function createInitialCachedGlobal(): MirrorCachedGlobalState {
+  return {
+    chains: {
+      mainnet: PUBLIC_GLOBAL_SNAPSHOT.mainnetChain,
+      testnet: PUBLIC_GLOBAL_SNAPSHOT.testnetChain,
+    },
+    stats: {
+      mainnet: PUBLIC_GLOBAL_SNAPSHOT.mainnetStats,
+      testnet: PUBLIC_GLOBAL_SNAPSHOT.testnetStats,
+    },
+    governance: PUBLIC_GLOBAL_SNAPSHOT.governance,
+    storeAgents: PUBLIC_GLOBAL_SNAPSHOT.storeAgents,
+    docs: PUBLIC_GLOBAL_SNAPSHOT.docs,
+    evolution: PUBLIC_GLOBAL_SNAPSHOT.evolution,
+    topology: {
+      mainnet: buildDeterministicMultiLinkTopology('mainnet'),
+      testnet: buildDeterministicMultiLinkTopology('testnet'),
+    },
+    syncedAt: PUBLIC_GLOBAL_SNAPSHOT.capturedAt,
+  };
+}
+
 function readMirrorDb(): MirrorDbState {
-  const gov = defaultGovernance();
-  gov.liveButtonSites = gov.items.filter((i) => i.status === 'live-admin' || i.status === 'approved');
+  const baselineCached = createInitialCachedGlobal();
+  const gov = PUBLIC_GLOBAL_SNAPSHOT.governance || defaultGovernance();
   const fallback: MirrorDbState = {
     accounts: {},
     workspaces: {},
-    storeAgents: defaultStoreAgents(),
+    storeAgents:
+      PUBLIC_GLOBAL_SNAPSHOT.storeAgents.length > 0
+        ? PUBLIC_GLOBAL_SNAPSHOT.storeAgents
+        : defaultStoreAgents(),
     mainnetBlocks: [],
     testnetBlocks: [],
     pendingSyncBlocks: { mainnet: [], testnet: [] },
-    cachedGlobal: { chains: {}, stats: {}, topology: {} },
+    cachedGlobal: baselineCached,
     governance: gov,
   };
   if (typeof window === 'undefined') return fallback;
@@ -170,11 +198,38 @@ function readMirrorDb(): MirrorDbState {
       | Partial<Record<ChainNetworkId, ChainBlock[]>>
       | undefined;
     const cachedRaw = parsed.cachedGlobal as Partial<MirrorCachedGlobalState> | undefined;
+
+    const pickChain = (net: ChainNetworkId): ChainLedgerStatus => {
+      const base =
+        net === 'testnet'
+          ? PUBLIC_GLOBAL_SNAPSHOT.testnetChain
+          : PUBLIC_GLOBAL_SNAPSHOT.mainnetChain;
+      const saved = cachedRaw?.chains?.[net];
+      return saved && typeof saved.blockHeight === 'number' && saved.blockHeight >= base.blockHeight
+        ? saved
+        : base;
+    };
+
+    const pickStats = (net: ChainNetworkId): EcosystemPublicStats => {
+      const base =
+        net === 'testnet'
+          ? PUBLIC_GLOBAL_SNAPSHOT.testnetStats
+          : PUBLIC_GLOBAL_SNAPSHOT.mainnetStats;
+      const saved = cachedRaw?.stats?.[net];
+      return saved &&
+        saved.chain &&
+        typeof saved.chain.blockHeight === 'number' &&
+        saved.chain.blockHeight >= base.chain.blockHeight
+        ? saved
+        : base;
+    };
+
     return {
       accounts: parsed.accounts && typeof parsed.accounts === 'object' ? parsed.accounts : {},
       workspaces: parsed.workspaces && typeof parsed.workspaces === 'object' ? parsed.workspaces : {},
       storeAgents:
-        Array.isArray(parsed.storeAgents) && parsed.storeAgents.length > 0
+        Array.isArray(parsed.storeAgents) &&
+        parsed.storeAgents.length >= fallback.storeAgents.length
           ? parsed.storeAgents
           : fallback.storeAgents,
       mainnetBlocks: Array.isArray(parsed.mainnetBlocks) ? parsed.mainnetBlocks : [],
@@ -184,13 +239,42 @@ function readMirrorDb(): MirrorDbState {
         testnet: Array.isArray(pendingRaw?.testnet) ? pendingRaw.testnet : [],
       },
       cachedGlobal: {
-        chains: cachedRaw?.chains && typeof cachedRaw.chains === 'object' ? cachedRaw.chains : {},
-        stats: cachedRaw?.stats && typeof cachedRaw.stats === 'object' ? cachedRaw.stats : {},
-        governance: cachedRaw?.governance?.items ? cachedRaw.governance : undefined,
-        storeAgents: Array.isArray(cachedRaw?.storeAgents) ? cachedRaw.storeAgents : undefined,
+        chains: {
+          mainnet: pickChain('mainnet'),
+          testnet: pickChain('testnet'),
+        },
+        stats: {
+          mainnet: pickStats('mainnet'),
+          testnet: pickStats('testnet'),
+        },
+        governance:
+          cachedRaw?.governance?.items &&
+          cachedRaw.governance.items.length >= PUBLIC_GLOBAL_SNAPSHOT.governance.items.length
+            ? cachedRaw.governance
+            : PUBLIC_GLOBAL_SNAPSHOT.governance,
+        storeAgents:
+          Array.isArray(cachedRaw?.storeAgents) &&
+          cachedRaw.storeAgents.length >= PUBLIC_GLOBAL_SNAPSHOT.storeAgents.length
+            ? cachedRaw.storeAgents
+            : PUBLIC_GLOBAL_SNAPSHOT.storeAgents,
+        docs:
+          cachedRaw?.docs &&
+          cachedRaw.docs.revisionsCount >= PUBLIC_GLOBAL_SNAPSHOT.docs.revisionsCount
+            ? cachedRaw.docs
+            : PUBLIC_GLOBAL_SNAPSHOT.docs,
+        evolution:
+          cachedRaw?.evolution &&
+          cachedRaw.evolution.totalCycles >= PUBLIC_GLOBAL_SNAPSHOT.evolution.totalCycles
+            ? cachedRaw.evolution
+            : PUBLIC_GLOBAL_SNAPSHOT.evolution,
         topology:
-          cachedRaw?.topology && typeof cachedRaw.topology === 'object' ? cachedRaw.topology : {},
-        syncedAt: typeof cachedRaw?.syncedAt === 'string' ? cachedRaw.syncedAt : undefined,
+          cachedRaw?.topology && typeof cachedRaw.topology === 'object'
+            ? { ...baselineCached.topology, ...cachedRaw.topology }
+            : baselineCached.topology,
+        syncedAt:
+          typeof cachedRaw?.syncedAt === 'string'
+            ? cachedRaw.syncedAt
+            : PUBLIC_GLOBAL_SNAPSHOT.capturedAt,
       },
       governance: parsed.governance?.items ? parsed.governance : gov,
     };
@@ -622,6 +706,20 @@ export function mirrorCacheGlobalStore(items: StoreAgentApp[]): void {
   writeMirrorDb(db);
 }
 
+export function mirrorCacheGlobalDocs(docs: DocsLedgerState): void {
+  const db = readMirrorDb();
+  db.cachedGlobal.docs = docs;
+  db.cachedGlobal.syncedAt = new Date().toISOString();
+  writeMirrorDb(db);
+}
+
+export function mirrorCacheGlobalEvolution(evolution: SystemEvolutionState): void {
+  const db = readMirrorDb();
+  db.cachedGlobal.evolution = evolution;
+  db.cachedGlobal.syncedAt = new Date().toISOString();
+  writeMirrorDb(db);
+}
+
 export async function mirrorGetChainLedger(
   network: ChainNetworkId = 'mainnet'
 ): Promise<ChainLedgerStatus> {
@@ -634,12 +732,60 @@ export async function mirrorGetChainLedger(
   const pending = db.pendingSyncBlocks[net] || [];
   const cached = db.cachedGlobal.chains[net];
 
-  // If we have a verified global snapshot cached and no pending local blocks, surface the synced global height
-  // while guaranteeing deterministic Foundation Blocks #0..#5 match canonical hashes bit-for-bit.
   if (cached && pending.length === 0) {
     return {
       ...cached,
       foundationBlocks: canonicalFoundation,
+    };
+  }
+
+  if (cached && pending.length > 0) {
+    const oldestToNewestTail = [...cached.blocks].reverse().concat(pending);
+    const tailCheck = await verifyBlockchainLedger(oldestToNewestTail);
+    const lastPending = pending[pending.length - 1];
+    const latestHeight = lastPending ? lastPending.index + 1 : cached.blockHeight;
+    const basePeerSummary = cached.peerNetworkSummary || {
+      mainnet: {
+        network: 'mainnet' as const,
+        chainId: CHAIN_NETWORKS.mainnet.chainId,
+        label: 'Mainnet',
+        blockHeight: cached.blockHeight,
+        verified: true,
+        autonomousBlocksCount: 0,
+        intervalSeconds: CHAIN_NETWORKS.mainnet.blockIntervalSeconds,
+      },
+      testnet: {
+        network: 'testnet' as const,
+        chainId: CHAIN_NETWORKS.testnet.chainId,
+        label: 'Testnet',
+        blockHeight: db.cachedGlobal.chains.testnet?.blockHeight ?? 5,
+        verified: true,
+        autonomousBlocksCount: 0,
+        intervalSeconds: CHAIN_NETWORKS.testnet.blockIntervalSeconds,
+      },
+    };
+    return {
+      ...cached,
+      blockHeight: Math.max(cached.blockHeight, latestHeight),
+      verified: cached.verified && tailCheck.verified,
+      blocks: [...pending].reverse().concat(cached.blocks).slice(0, 60),
+      foundationBlocks: canonicalFoundation,
+      peerNetworkSummary: {
+        mainnet: {
+          ...basePeerSummary.mainnet,
+          blockHeight:
+            net === 'mainnet'
+              ? Math.max(cached.blockHeight, latestHeight)
+              : db.cachedGlobal.chains.mainnet?.blockHeight ?? basePeerSummary.mainnet.blockHeight,
+        },
+        testnet: {
+          ...basePeerSummary.testnet,
+          blockHeight:
+            net === 'testnet'
+              ? Math.max(cached.blockHeight, latestHeight)
+              : db.cachedGlobal.chains.testnet?.blockHeight ?? basePeerSummary.testnet.blockHeight,
+        },
+      },
     };
   }
 
@@ -700,13 +846,23 @@ export async function mirrorAnchorBlock(params: {
   const net = normalizeChainNetwork(params.network);
   const db = readMirrorDb();
   const list = await ensureMirrorChainSeeded(db, net);
+  const pending = db.pendingSyncBlocks[net] || [];
+  const cachedLatest = db.cachedGlobal.chains[net]?.blocks?.[0];
+  const tipBlock =
+    pending.length > 0
+      ? pending[pending.length - 1]
+      : cachedLatest && cachedLatest.index >= (list[list.length - 1]?.index ?? 0)
+      ? cachedLatest
+      : list[list.length - 1];
+
   const actor = params.actorDisplayName || 'Mirror User';
-  const isRfofAdmin = actor.trim().toLowerCase() === '@rfof-network' || actor.trim().toLowerCase() === 'rfof-network';
+  const isRfofAdmin =
+    actor.trim().toLowerCase() === '@rfof-network' || actor.trim().toLowerCase() === 'rfof-network';
   const resolvedEntity: AgentEntityType =
     params.entityType || (isRfofAdmin ? 'admin-agent' : 'user-agent');
-  const prevHash = list[list.length - 1]?.blockHash || '0'.repeat(128);
+  const prevHash = tipBlock?.blockHash || '0'.repeat(128);
   const block = await buildPqcChainBlock({
-    index: (list[list.length - 1]?.index ?? -1) + 1,
+    index: (tipBlock?.index ?? -1) + 1,
     network: net,
     prevHash,
     pqcStrategy: params.pqcStrategy || 'hybrid-ml-dsa-87',
@@ -724,7 +880,7 @@ export async function mirrorAnchorBlock(params: {
   } else {
     db.mainnetBlocks = [...list, block];
   }
-  db.pendingSyncBlocks[net] = [...(db.pendingSyncBlocks[net] || []), block].slice(-24);
+  db.pendingSyncBlocks[net] = [...pending, block].slice(-24);
   writeMirrorDb(db);
   const chain = await mirrorGetChainLedger(net);
   return { block, chain };
@@ -732,15 +888,17 @@ export async function mirrorAnchorBlock(params: {
 
 export function mirrorGetGovernanceCatalog(): GovernanceCatalogState {
   const db = readMirrorDb();
-  return db.cachedGlobal.governance || db.governance;
+  return db.cachedGlobal.governance || PUBLIC_GLOBAL_SNAPSHOT.governance || db.governance;
 }
 
 export function mirrorGetStoreAgents(): StoreAgentApp[] {
   const db = readMirrorDb();
-  const cached = db.cachedGlobal.storeAgents || [];
+  const cached = db.cachedGlobal.storeAgents || PUBLIC_GLOBAL_SNAPSHOT.storeAgents || [];
   if (cached.length === 0) return db.storeAgents;
   const seen = new Set(cached.map((s) => s.id));
-  const localExtras = db.storeAgents.filter((s) => s.id.startsWith('store-mirror-') && !seen.has(s.id));
+  const localExtras = db.storeAgents.filter(
+    (s) => s.id.startsWith('store-mirror-') && !seen.has(s.id)
+  );
   return [...localExtras, ...cached];
 }
 
@@ -771,9 +929,38 @@ export async function mirrorGetEcosystemStats(
   const net = normalizeChainNetwork(network);
   const db = readMirrorDb();
   const pending = db.pendingSyncBlocks[net] || [];
-  if (db.cachedGlobal.stats[net] && pending.length === 0) {
-    return db.cachedGlobal.stats[net]!;
+  const baseStats =
+    db.cachedGlobal.stats[net] ||
+    (net === 'testnet' ? PUBLIC_GLOBAL_SNAPSHOT.testnetStats : PUBLIC_GLOBAL_SNAPSHOT.mainnetStats);
+
+  if (baseStats) {
+    if (pending.length === 0) {
+      return baseStats;
+    }
+    const latestPending = pending[pending.length - 1];
+    const mergedTimeline = [
+      ...baseStats.chain.timeline,
+      ...pending.map((b) => ({
+        index: b.index,
+        timestamp: b.timestamp,
+        actionType: b.actionType,
+        entityType: b.entityType || ('user-agent' as AgentEntityType),
+        pqcStrategy: b.pqcStrategy,
+        autonomous: b.entityType === 'system-agent',
+      })),
+    ].slice(-24);
+
+    return {
+      ...baseStats,
+      generatedAt: new Date().toISOString(),
+      chain: {
+        ...baseStats.chain,
+        blockHeight: Math.max(baseStats.chain.blockHeight, latestPending.index + 1),
+        timeline: mergedTimeline,
+      },
+    };
   }
+
   const chain = await mirrorGetChainLedger(net);
   const gov = mirrorGetGovernanceCatalog();
   const store = mirrorGetStoreAgents();
@@ -788,7 +975,7 @@ export async function mirrorGetEcosystemStats(
       autonomousBlocksCount: chain.analytics?.autonomousBlocksCount ?? 3,
       uniqueWalletsCount: chain.analytics?.uniqueWalletsCount ?? 2,
       uniqueDomainsCount: chain.analytics?.uniqueDomainsCount ?? 2,
-      meanHashEntropyBits: chain.analytics?.meanHashEntropyBits ?? 255,
+      meanHashEntropyBits: chain.analytics?.meanHashEntropyBits ?? 500.8,
       merkleIntegrityPercent: 100,
       networks: chain.peerNetworkSummary,
       byEntity: chain.analytics?.byEntity ?? {
@@ -802,7 +989,7 @@ export async function mirrorGetEcosystemStats(
         'slh-dsa-sha512': 0,
         'lattice-kyber-seal': 0,
       },
-      timeline: blocksAsc.slice(-16).map((b) => ({
+      timeline: blocksAsc.slice(-24).map((b) => ({
         index: b.index,
         timestamp: b.timestamp,
         actionType: b.actionType,
@@ -813,16 +1000,10 @@ export async function mirrorGetEcosystemStats(
     },
     evolution: {
       autoEnabled: true,
-      intervalSeconds: 20,
-      totalCycles: 6,
+      intervalSeconds: 45,
+      totalCycles: PUBLIC_GLOBAL_SNAPSHOT.evolution.totalCycles,
       verified: true,
-      pillarLevels: {
-        'scanner-forensics': 2,
-        'aagent-intelligence': 2,
-        'pqc-chain-wallet': 2,
-        'vault-auth-security': 2,
-        'docs-community-ux': 2,
-      },
+      pillarLevels: PUBLIC_GLOBAL_SNAPSHOT.evolution.pillarLevels,
       pillarLabels: {
         'scanner-forensics': 'Scanner & Forensik',
         'aagent-intelligence': 'aAgent & Chat',
@@ -834,25 +1015,19 @@ export async function mirrorGetEcosystemStats(
     },
     docs: {
       verified: true,
-      revisionsCount: 6,
-      totalFiles: 36,
-      totalLines: 14800,
-      apiRoutesCount: 28,
+      revisionsCount: PUBLIC_GLOBAL_SNAPSHOT.docs.revisionsCount,
+      totalFiles: PUBLIC_GLOBAL_SNAPSHOT.docs.inventory.totalFiles,
+      totalLines: PUBLIC_GLOBAL_SNAPSHOT.docs.inventory.totalLines,
+      apiRoutesCount: PUBLIC_GLOBAL_SNAPSHOT.docs.inventory.apiRoutesCount,
       rulesCount: 5,
-      categoryBreakdown: [
-        { category: 'frontend', label: 'Frontend UI & Charts', filesCount: 18, linesCount: 7200, sharePercent: 48.6 },
-        { category: 'backend', label: 'Core Router & Engine', filesCount: 8, linesCount: 4100, sharePercent: 27.7 },
-        { category: 'blockchain-pqc', label: 'PQC-Blockchain & Ledger', filesCount: 4, linesCount: 1800, sharePercent: 12.2 },
-        { category: 'security-vault', label: 'Auth & Secret Vault', filesCount: 4, linesCount: 1200, sharePercent: 8.1 },
-        { category: 'serverless-edge', label: 'Serverless Edge API', filesCount: 2, linesCount: 500, sharePercent: 3.4 },
-      ],
+      categoryBreakdown: PUBLIC_GLOBAL_SNAPSHOT.mainnetStats.docs.categoryBreakdown,
       revisionSeries: [],
     },
     insights: {
       liveCount: gov.liveButtonSites.length,
       votingCount: gov.votingProposals.length,
       rejectedCount: 0,
-      totalVotesUp: 12,
+      totalVotesUp: 2,
       totalVotesDown: 0,
       storeAgentsCount: store.length,
       rfofStoreAgentsCount: store.filter((s) => s.isRfofNetwork).length,
@@ -873,62 +1048,11 @@ export async function mirrorGetEcosystemStats(
 }
 
 export function mirrorGetDocsLedger(): DocsLedgerState {
-  return {
-    docId: 'codetrace-docs-mirror',
-    verified: true,
-    revisionsCount: 6,
-    hasPendingCodeChanges: false,
-    pendingChangedFiles: [],
-    inventory: {
-      scannedAt: new Date().toISOString(),
-      codebaseFingerprint: 'browser-mirror-sync',
-      totalFiles: 36,
-      totalLines: 14800,
-      apiRoutesCount: 28,
-      hardcodedConstants: [
-        {
-          name: 'SYSTEM_AGENT_DOMAIN',
-          domain: 'PQC-Registry',
-          valueSummary: SYSTEM_AGENT_DOMAIN,
-          location: 'shared/pqcBlockchain.ts',
-        },
-        {
-          name: 'SYSTEM_AGENT_WALLET',
-          domain: 'PQC-Wallet',
-          valueSummary: SYSTEM_AGENT_WALLET,
-          location: 'shared/pqcBlockchain.ts',
-        },
-        {
-          name: 'ADMIN_AGENT_WALLET',
-          domain: 'Admin-Wallet',
-          valueSummary: ADMIN_AGENT_WALLET,
-          location: 'shared/pqcBlockchain.ts',
-        },
-      ],
-      modules: [],
-    },
-    writingMethodology: [],
-    history: [],
-  };
+  const db = readMirrorDb();
+  return db.cachedGlobal.docs || PUBLIC_GLOBAL_SNAPSHOT.docs;
 }
 
 export function mirrorGetEvolutionState(): SystemEvolutionState {
-  const now = new Date().toISOString();
-  return {
-    autoEnabled: true,
-    intervalSeconds: 20,
-    focusPreference: 'all',
-    lastCycleAt: now,
-    nextCycleDueAt: now,
-    totalCycles: 6,
-    verified: true,
-    pillarLevels: {
-      'scanner-forensics': 2,
-      'aagent-intelligence': 2,
-      'pqc-chain-wallet': 2,
-      'vault-auth-security': 2,
-      'docs-community-ux': 2,
-    },
-    cycles: [],
-  };
+  const db = readMirrorDb();
+  return db.cachedGlobal.evolution || PUBLIC_GLOBAL_SNAPSHOT.evolution;
 }

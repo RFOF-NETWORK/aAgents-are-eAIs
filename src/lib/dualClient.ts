@@ -38,7 +38,9 @@ import type {
 import {
   mirrorAnchorBlock,
   mirrorCacheGlobalChain,
+  mirrorCacheGlobalDocs,
   mirrorCacheGlobalEcosystemStats,
+  mirrorCacheGlobalEvolution,
   mirrorCacheGlobalGovernance,
   mirrorCacheGlobalStore,
   mirrorClearPendingSyncBlocks,
@@ -1218,6 +1220,7 @@ export async function fetchDocsLedger(
           response.status
         );
       }
+      mirrorCacheGlobalDocs(data.docs);
       return { docs: data.docs, runtime };
     },
     () => ({ docs: mirrorGetDocsLedger(), runtime: 'offline' })
@@ -1435,6 +1438,7 @@ export async function fetchSystemEvolutionState(
           response.status
         );
       }
+      mirrorCacheGlobalEvolution(data.evolution);
       return { evolution: data.evolution, runtime };
     },
     () => ({ evolution: mirrorGetEvolutionState(), runtime: 'offline' })
