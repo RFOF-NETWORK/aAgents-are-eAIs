@@ -944,6 +944,7 @@ export function LandingGateView({
               title: 'Web-Hauptportal',
               desc: 'Full-Cloud-Zugang mit direktem Login, Wallet & Settings.',
               query: '?entry=web',
+              externalUrl: '',
               icon: Globe,
             },
             {
@@ -951,6 +952,7 @@ export function LandingGateView({
               title: 'GitHub Pages (Parallel)',
               desc: 'Statischer Pages-Einstieg, analog & dauerhaft verknüpft.',
               query: '?entry=github-pages',
+              externalUrl: 'https://rfof-network.github.io/aAgents-are-eAIs/?entry=github-pages',
               icon: Server,
             },
             {
@@ -958,6 +960,7 @@ export function LandingGateView({
               title: 'Entwickler Repo → System',
               desc: 'Direkt vom GitHub-Repo / Page ins eigene System.',
               query: '?entry=github-repo',
+              externalUrl: 'https://github.com/RFOF-NETWORK/aAgents-are-eAIs',
               icon: GitBranch,
             },
             {
@@ -965,14 +968,16 @@ export function LandingGateView({
               title: 'Less Cloud (Spiegel)',
               desc: 'Paralleler Serverless-Endpunkt über /serverless/api/*.',
               query: '?entry=serverless',
+              externalUrl: '',
               icon: Cloud,
             },
           ].map((item) => {
             const Icon = item.icon;
             const href =
-              typeof window !== 'undefined'
+              item.externalUrl ||
+              (typeof window !== 'undefined'
                 ? `${window.location.origin}${window.location.pathname}${item.query}`
-                : `/${item.query}`;
+                : `/${item.query}`);
             return (
               <div
                 key={item.id}
@@ -986,12 +991,24 @@ export function LandingGateView({
                   <p className="text-[11px] text-slate-600 leading-relaxed">{item.desc}</p>
                 </div>
                 <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200/70">
-                  <a
-                    href={item.query}
-                    className="text-[11px] font-semibold text-blue-700 hover:underline whitespace-nowrap"
-                  >
-                    Zugang öffnen
-                  </a>
+                  <div className="flex items-center gap-3">
+                    <a
+                      href={item.query}
+                      className="text-[11px] font-semibold text-blue-700 hover:underline whitespace-nowrap"
+                    >
+                      Zugang öffnen
+                    </a>
+                    {item.externalUrl && (
+                      <a
+                        href={item.externalUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-[11px] font-medium text-slate-600 hover:text-slate-900 hover:underline whitespace-nowrap"
+                      >
+                        GitHub
+                      </a>
+                    )}
+                  </div>
                   <button
                     type="button"
                     onClick={async () => {

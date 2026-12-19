@@ -17,23 +17,50 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      pages_enabled: ${{ steps.pages_cfg.outcome }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
         with:
-          node-version: 20
-      - run: npm ci
-      - run: GITHUB_PAGES=true npm run build
-      - uses: actions/upload-pages-artifact@v3
+          node-version: 22
+
+      - name: Install dependencies (supports bun.lock / missing package-lock.json)
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Configure GitHub Pages
+        id: pages_cfg
+        continue-on-error: true
+        uses: actions/configure-pages@v5
+
+      - name: Build static parallel GitHub Pages bundle
+        env:
+          GITHUB_PAGES: "true"
+          VITE_BACKEND_API_URL: ${{ vars.BACKEND_API_URL || 'https://ais-pre-xp3szmlbb7z46ezg5244mi-85045787027.europe-west2.run.app' }}
+        run: npm run build
+
+      - name: Upload Pages artifact
+        if: steps.pages_cfg.outcome == 'success'
+        uses: actions/upload-pages-artifact@v3
         with:
           path: ./dist
 
   deploy:
     needs: build
+    if: needs.build.outputs.pages_enabled == 'success'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - id: deployment
+      - name: Deploy to GitHub Pages
+        id: deployment
         uses: actions/deploy-pages@v4
