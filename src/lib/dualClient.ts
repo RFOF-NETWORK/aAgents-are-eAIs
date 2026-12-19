@@ -85,17 +85,59 @@ export function isStaticDeploymentHost(): boolean {
   );
 }
 
+export async function parseJsonSafe<T>(
+  response: Response,
+  fallbackMessage = 'Backend-Antwort konnte nicht als JSON gelesen werden.'
+): Promise<T> {
+  const rawText = await response.text();
+  const trimmed = rawText.trimStart();
+  if (!trimmed) {
+    return {} as T;
+  }
+  if (trimmed.startsWith('<')) {
+    throw new Error(
+      `Backend-Endpunkt gab HTML statt JSON zurück (Status ${response.status}). Falls du über GitHub Pages zugreifst, prüfe bitte die Backend-URL (?api=...) oder aktiviere den Shared-App-Server im AI Studio.`
+    );
+  }
+  try {
+    return JSON.parse(rawText) as T;
+  } catch {
+    throw new Error(`${fallbackMessage} (Status ${response.status})`);
+  }
+}
+
+function isIncompatibleDevOrigin(candidateBase: string): boolean {
+  if (!candidateBase || typeof window === 'undefined') return false;
+  try {
+    const targetHost = new URL(candidateBase).hostname.toLowerCase();
+    const currentHost = window.location.hostname.toLowerCase();
+    // ais-dev-*.run.app always forces Google iframe cookie-check redirects when accessed cross-origin
+    if (targetHost.includes('ais-dev-') && currentHost !== targetHost) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 export function resolveCandidateBases(config: DualBackendConfig): Array<{
   label: 'serverfull' | 'serverless';
   baseUrl: string;
 }> {
-  const cleanServerless = sanitizeBaseUrl(config.serverlessUrl) || '';
-  let envRemoteBase = '';
+  const rawServerless = sanitizeBaseUrl(config.serverlessUrl) || '';
+  const staticHost = isStaticDeploymentHost();
+  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
 
-  if (typeof import.meta !== 'undefined' && import.meta.env && typeof import.meta.env.VITE_BACKEND_API_URL === 'string') {
-    envRemoteBase = sanitizeBaseUrl(import.meta.env.VITE_BACKEND_API_URL) || '';
-  }
-  if (!envRemoteBase && typeof window !== 'undefined') {
+  const cleanServerless =
+    rawServerless &&
+    !isIncompatibleDevOrigin(rawServerless) &&
+    !(staticHost && currentOrigin && rawServerless.startsWith(currentOrigin))
+      ? rawServerless
+      : '';
+
+  let envRemoteBase = '';
+  if (typeof window !== 'undefined') {
     const paramApi = new URLSearchParams(window.location.search).get('api');
     if (paramApi) {
       envRemoteBase = sanitizeBaseUrl(paramApi) || '';
@@ -111,10 +153,21 @@ export function resolveCandidateBases(config: DualBackendConfig): Array<{
       // Ignore localStorage read errors
     }
   }
+  if (
+    !envRemoteBase &&
+    typeof import.meta !== 'undefined' &&
+    import.meta.env &&
+    typeof import.meta.env.VITE_BACKEND_API_URL === 'string'
+  ) {
+    envRemoteBase = sanitizeBaseUrl(import.meta.env.VITE_BACKEND_API_URL) || '';
+  }
 
-  // If running on a static host (such as GitHub Pages) and no custom backend URL is given,
-  // automatically route dynamic API calls to the live Cloud Backend!
-  if (!envRemoteBase && isStaticDeploymentHost()) {
+  if (isIncompatibleDevOrigin(envRemoteBase)) {
+    envRemoteBase = '';
+  }
+
+  // On static hosts (GitHub Pages, etc.) always target a live Cloud Backend instead of empty relative origin
+  if (!envRemoteBase && staticHost) {
     envRemoteBase = CLOUD_BACKEND_ORIGIN;
   }
 
@@ -125,25 +178,32 @@ export function resolveCandidateBases(config: DualBackendConfig): Array<{
     ? { label: 'serverless' as const, baseUrl: `${envRemoteBase}/serverless` }
     : null;
 
-  const list: Array<{ label: 'serverfull' | 'serverless'; baseUrl: string }> = [];
+  const rawList: Array<{ label: 'serverfull' | 'serverless'; baseUrl: string }> = [];
 
   if (config.preference === 'serverless') {
-    if (serverlessEntry) list.push(serverlessEntry);
-    list.push(serverfullEntry);
+    if (serverlessEntry) rawList.push(serverlessEntry);
+    rawList.push(serverfullEntry);
   } else {
-    list.push(serverfullEntry);
+    rawList.push(serverfullEntry);
     if (serverlessEntry && serverlessEntry.baseUrl !== serverfullEntry.baseUrl) {
-      list.push(serverlessEntry);
+      rawList.push(serverlessEntry);
     }
   }
 
-  // If on static hosting and not already targeting CLOUD_BACKEND_ORIGIN, ensure CLOUD_BACKEND_ORIGIN is added as failover
-  if (isStaticDeploymentHost() && envRemoteBase !== CLOUD_BACKEND_ORIGIN) {
-    list.push({ label: 'serverfull', baseUrl: CLOUD_BACKEND_ORIGIN });
-    list.push({ label: 'serverless', baseUrl: `${CLOUD_BACKEND_ORIGIN}/serverless` });
+  if (staticHost && envRemoteBase !== CLOUD_BACKEND_ORIGIN) {
+    rawList.push({ label: 'serverfull', baseUrl: CLOUD_BACKEND_ORIGIN });
+    rawList.push({ label: 'serverless', baseUrl: `${CLOUD_BACKEND_ORIGIN}/serverless` });
   }
 
-  return list;
+  const seen = new Set<string>();
+  return rawList.filter((entry) => {
+    if (staticHost && !entry.baseUrl) return false;
+    if (isIncompatibleDevOrigin(entry.baseUrl)) return false;
+    const key = `${entry.label}:${entry.baseUrl}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 function buildAuthHeaders(config: DualBackendConfig, json = true): Record<string, string> {
@@ -172,12 +232,36 @@ export async function fetchWithDualFailover(
     const targetUrl = `${candidate.baseUrl}${path}`;
     try {
       const res = await fetch(targetUrl, init);
-      const contentType = res.headers.get('content-type') || '';
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+
+      if (
+        res.redirected &&
+        (res.url.includes('__cookie_check') || res.url.includes('accounts.google.com'))
+      ) {
+        lastError = new Error(
+          `Backend (${candidate.label}) erfordert Google-Session-Cookie oder Redirect-Freigabe.`
+        );
+        continue;
+      }
 
       // If a static host returned HTML or 404 for an /api/ route, skip to next candidate
       if (res.status === 404 || (contentType.includes('text/html') && path.startsWith('/api'))) {
-        lastError = new Error(`Route ${path} auf ${candidate.label} nicht gefunden (Status ${res.status})`);
+        lastError = new Error(
+          `API-Route ${path} auf ${candidate.label} nicht erreichbar (Status ${res.status}).`
+        );
         continue;
+      }
+
+      // Inspect body on non-streaming routes to prevent HTML proxy pages from crashing JSON.parse
+      if (path.startsWith('/api') && !path.includes('/api/scan-agent')) {
+        const preview = await res.clone().text().catch(() => '');
+        const trimmed = preview.trimStart();
+        if (trimmed.startsWith('<')) {
+          lastError = new Error(
+            `Backend (${candidate.label}) lieferte HTML statt JSON (Status ${res.status}).`
+          );
+          continue;
+        }
       }
 
       // Failover on 5xx server errors
@@ -201,6 +285,14 @@ export async function fetchWithDualFailover(
     } catch (err) {
       lastError = err;
     }
+  }
+
+  if (isStaticDeploymentHost()) {
+    throw new Error(
+      `Das Cloud-Backend für GitHub Pages antwortet aktuell mit HTML/404 (${
+        lastError instanceof Error ? lastError.message : 'nicht veröffentlicht'
+      }). Bitte im AI Studio auf Share/Publish klicken oder eine erreichbare Backend-URL über ?api=... angeben.`
+    );
   }
 
   throw lastError instanceof Error
@@ -240,18 +332,17 @@ export async function initOrSyncSession(
       effectiveConfig
     );
 
-    let data: {
+    const data = await parseJsonSafe<{
       sessionId?: string;
       sessionToken?: string;
       storeMode?: string;
       error?: string;
-    } = {};
-
-    try {
-      data = (await response.json()) as typeof data;
-    } catch {
-      // Non-json response
-    }
+    }>(response, 'Session-Antwort ungültig.').catch(() => ({
+      sessionId: undefined,
+      sessionToken: undefined,
+      storeMode: undefined,
+      error: undefined,
+    }));
 
     if (!response.ok) {
       throw new Error(data.error || `Session-Anfrage fehlgeschlagen (${response.status}).`);
@@ -285,7 +376,7 @@ export async function fetchEnvironmentReadiness(
     },
     config
   );
-  const data = (await response.json()) as Partial<EnvironmentReadiness>;
+  const data = (await parseJsonSafe(response)) as Partial<EnvironmentReadiness>;
   if (!response.ok) {
     throw new Error(`Health-Check fehlgeschlagen (${response.status})`);
   }
@@ -312,7 +403,7 @@ export async function fetchEcosystemStats(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     stats?: EcosystemPublicStats;
     error?: string;
   };
@@ -348,7 +439,7 @@ export async function registerAccount(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     user?: AuthUser;
     authToken?: string;
     walletAddress?: string;
@@ -391,7 +482,7 @@ export async function registerWithWallet(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     user?: AuthUser;
     authToken?: string;
     walletAddress?: string;
@@ -424,7 +515,7 @@ export async function loginWithWallet(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     user?: AuthUser;
     authToken?: string;
     error?: string;
@@ -462,7 +553,7 @@ export async function linkAccountCredentials(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     user?: AuthUser;
     authToken?: string;
     vault?: AccountVaultInfo;
@@ -485,7 +576,7 @@ export async function fetchUserVault(
     },
     config
   );
-  const data = (await response.json()) as { vault?: AccountVaultInfo; error?: string };
+  const data = (await parseJsonSafe(response)) as { vault?: AccountVaultInfo; error?: string };
   if (!response.ok || !data.vault) {
     throw new Error(data.error || 'Account-Tresor konnte nicht geladen werden.');
   }
@@ -509,7 +600,7 @@ export async function setupRecoveryAccountRemote(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     user?: AuthUser;
     recoveryAccount?: { userKey: string; username: string; displayName: string; mode: 'create' | 'link' };
     error?: string;
@@ -533,7 +624,7 @@ export async function requestPasswordRecoveryRemote(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     ok?: boolean;
     message?: string;
     expiresInMinutes?: number;
@@ -570,7 +661,7 @@ export async function verifyPasswordRecoveryRemote(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     user?: AuthUser;
     authToken?: string;
     revokedSecondaryUserKey?: string;
@@ -603,7 +694,7 @@ export async function fetchRecoveryInboxRemote(
     },
     config
   );
-  const data = (await response.json().catch(() => ({}))) as {
+  const data = (await parseJsonSafe(response).catch(() => ({}))) as {
     messages?: RecoveryInboxMessage[];
     code?: string;
     error?: string;
@@ -638,7 +729,7 @@ export async function dismissRecoveryInboxMessageRemote(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     messages?: RecoveryInboxMessage[];
     error?: string;
   };
@@ -669,7 +760,7 @@ export async function updateAccountPasswordRemote(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     user?: AuthUser;
     vault?: AccountVaultInfo;
     error?: string;
@@ -692,7 +783,7 @@ export async function fetchBlockchainLedger(
     },
     config
   );
-  const data = (await response.json()) as ChainLedgerStatus & { error?: string };
+  const data = (await parseJsonSafe(response)) as ChainLedgerStatus & { error?: string };
   if (!response.ok || !Array.isArray(data.blocks)) {
     throw new Error(data.error || 'CodeTrace-Blockchain konnte nicht geladen werden.');
   }
@@ -713,7 +804,7 @@ export async function updatePqcStrategyRemote(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     user?: AuthUser;
     chain?: ChainLedgerStatus;
     error?: string;
@@ -743,7 +834,7 @@ export async function anchorBlockchainBlock(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     block?: ChainBlock;
     chain?: ChainLedgerStatus;
     error?: string;
@@ -765,7 +856,7 @@ export async function triggerTestnetFaucet(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     block?: ChainBlock;
     chain?: ChainLedgerStatus;
     error?: string;
@@ -801,7 +892,7 @@ export async function runAAgentGeneralChatRemote(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     answer?: string;
     usedGemini?: boolean;
     entityType?: string;
@@ -833,7 +924,7 @@ export async function fetchDocsLedger(
     },
     config
   );
-  const data = (await response.json()) as { docs?: DocsLedgerState; error?: string };
+  const data = (await parseJsonSafe(response)) as { docs?: DocsLedgerState; error?: string };
   if (!response.ok || !data.docs) {
     throw new Error(data.error || 'Dokumentations-Ledger konnte nicht geladen werden.');
   }
@@ -853,7 +944,7 @@ export async function expandDocsLedgerRemote(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     docs?: DocsLedgerState;
     usedGemini?: boolean;
     error?: string;
@@ -875,7 +966,7 @@ export async function fetchGovernanceCatalog(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     catalog?: GovernanceCatalogState;
     error?: string;
   };
@@ -907,7 +998,7 @@ export async function createButtonSiteOrProposalRemote(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     item?: DynamicButtonSiteItem;
     catalog?: GovernanceCatalogState;
     error?: string;
@@ -941,7 +1032,7 @@ export async function updateAdminButtonSiteRemote(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     item?: DynamicButtonSiteItem;
     catalog?: GovernanceCatalogState;
     error?: string;
@@ -971,7 +1062,7 @@ export async function voteOnProposalRemote(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     item?: DynamicButtonSiteItem;
     justApproved?: boolean;
     catalog?: GovernanceCatalogState;
@@ -1006,7 +1097,7 @@ export async function decideProposalAsAdminRemote(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     item?: DynamicButtonSiteItem;
     catalog?: GovernanceCatalogState;
     error?: string;
@@ -1028,7 +1119,7 @@ export async function fetchSystemEvolutionState(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     evolution?: SystemEvolutionState;
     error?: string;
   };
@@ -1055,7 +1146,7 @@ export async function triggerSystemEvolutionCycleRemote(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     evolution?: SystemEvolutionState;
     createdCycle?: SystemEvolutionCycle | null;
     error?: string;
@@ -1086,7 +1177,7 @@ export async function updateSystemEvolutionSettingsRemote(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     evolution?: SystemEvolutionState;
     error?: string;
   };
@@ -1110,7 +1201,7 @@ export async function loginAccount(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     user?: AuthUser;
     authToken?: string;
     error?: string;
@@ -1148,7 +1239,7 @@ export async function fetchAuthMe(
     },
     config
   );
-  const data = (await response.json().catch(() => ({}))) as {
+  const data = (await parseJsonSafe(response).catch(() => ({}))) as {
     user?: AuthUser;
     authStoreMode?: string;
     code?: string;
@@ -1177,7 +1268,7 @@ export async function fetchUserWorkspace(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     workspace?: UserWorkspaceData;
     error?: string;
   };
@@ -1200,7 +1291,7 @@ export async function saveUserWorkspaceRemote(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     workspace?: UserWorkspaceData;
     error?: string;
   };
@@ -1221,7 +1312,7 @@ export async function fetchStoreAgents(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     items?: StoreAgentApp[];
     error?: string;
   };
@@ -1244,7 +1335,7 @@ export async function deployStoreAgent(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     item?: StoreAgentApp;
     error?: string;
   };
@@ -1266,7 +1357,7 @@ export async function deleteStoreAgent(
     },
     config
   );
-  const data = (await response.json().catch(() => ({}))) as { error?: string };
+  const data = (await parseJsonSafe(response).catch(() => ({}))) as { error?: string };
   if (!response.ok) {
     throw new Error(data.error || 'Entfernen aus dem Store fehlgeschlagen.');
   }
@@ -1291,7 +1382,7 @@ export async function issueOAuthClientToken(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     access_token?: string;
     expires_in?: number;
     scope?: string;
@@ -1321,7 +1412,7 @@ export async function searchScanTargets(params: {
     },
     params.config
   );
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     hits?: TargetSearchHit[];
     error?: string;
   };
@@ -1529,7 +1620,14 @@ export async function runDualAgentScan(params: {
         }),
       });
 
-      if (response.status >= 500 || (candidates.length > 1 && response.status === 404)) {
+      const respCt = (response.headers.get('content-type') || '').toLowerCase();
+      if (
+        response.status >= 500 ||
+        response.status === 404 ||
+        respCt.includes('text/html') ||
+        (response.redirected &&
+          (response.url.includes('__cookie_check') || response.url.includes('accounts.google.com')))
+      ) {
         lastError = new Error(
           `${candidate.label} nicht verfügbar (${response.status}), wechsle auf Fallback...`
         );
@@ -1537,7 +1635,7 @@ export async function runDualAgentScan(params: {
       }
 
       if (!response.ok) {
-        const errData = (await response.json().catch(() => ({}))) as { error?: string };
+        const errData = (await parseJsonSafe(response).catch(() => ({}))) as { error?: string };
         throw new Error(errData.error || `Anfrage fehlgeschlagen (${response.status}).`);
       }
 
@@ -1607,7 +1705,7 @@ export async function runDualAgentScan(params: {
       config
     );
 
-    const data = (await response.json()) as ScanResponse & { error?: string };
+    const data = (await parseJsonSafe(response)) as ScanResponse & { error?: string };
     if (!response.ok) {
       throw new Error(data.error || `Fallback-Scan fehlgeschlagen (${response.status}).`);
     }
@@ -1668,7 +1766,7 @@ export async function runDualAgentChat(params: {
     params.config
   );
 
-  const data = (await response.json()) as {
+  const data = (await parseJsonSafe(response)) as {
     answer?: string;
     extraMatches?: ScanMatch[];
     error?: string;

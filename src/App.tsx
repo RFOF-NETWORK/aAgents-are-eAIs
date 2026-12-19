@@ -61,12 +61,15 @@ import {
   fetchUserVault,
   fetchUserWorkspace,
   fetchWithDualFailover,
+  CLOUD_BACKEND_ORIGIN,
   initOrSyncSession,
+  isStaticDeploymentHost,
   issueOAuthClientToken,
   linkAccountCredentials,
   loginAccount,
   loginWithWallet,
   logoutAccount,
+  parseJsonSafe,
   registerAccount,
   registerWithWallet,
   requestPasswordRecoveryRemote,
@@ -117,6 +120,7 @@ import type {
   SystemEvolutionPillar,
   SystemEvolutionState,
   TargetSearchHit,
+  UserWorkspaceData,
 } from './types/scanner';
 
 type ActiveTab =
@@ -261,11 +265,14 @@ export default function App() {
 
   // Dual Backend (Serverfull <-> Serverless <-> Offline) & Shared API Session (in memory)
   const [backendPreference, setBackendPreference] = useState<BackendPreference>('auto');
-  const [serverlessUrl, setServerlessUrl] = useState<string>(
-    () =>
-      (import.meta.env.VITE_SERVERLESS_API_URL as string | undefined) ||
-      `${getDefaultOrigin()}/serverless`
-  );
+  const [serverlessUrl, setServerlessUrl] = useState<string>(() => {
+    const envServerless = import.meta.env.VITE_SERVERLESS_API_URL as string | undefined;
+    if (envServerless) return envServerless;
+    const envBackend = import.meta.env.VITE_BACKEND_API_URL as string | undefined;
+    if (envBackend) return `${envBackend.replace(/\/+$/, '')}/serverless`;
+    if (isStaticDeploymentHost()) return `${CLOUD_BACKEND_ORIGIN}/serverless`;
+    return `${getDefaultOrigin()}/serverless`;
+  });
   // Auto-generated 1x on device entry (editable & regeneratable anytime in Launchpad)
   const [sessionSecretDraft, setSessionSecretDraft] = useState<string>(() => generateHexSecret(32));
   const [allowedOriginDraft, setAllowedOriginDraft] = useState<string>(() => getDefaultOrigin());
@@ -814,12 +821,12 @@ export default function App() {
       );
       setActiveRuntime(runtime);
 
-      const data = (await res.json()) as {
+      const data = await parseJsonSafe<{
         valid?: boolean;
         login?: string;
         codeSearchRemaining?: number;
         error?: string;
-      };
+      }>(res, 'GitHub-Token-Antwort konnte nicht gelesen werden.');
 
       if (!res.ok || !data.valid) {
         setTokenVerifyInfo({
@@ -1058,8 +1065,20 @@ export default function App() {
 
   const hydrateWorkspaceForAuth = async (user: AuthUser, token: string) => {
     const authedConfig: DualBackendConfig = { ...dualBackendConfig, authToken: token };
-    const { workspace, runtime } = await fetchUserWorkspace(authedConfig);
-    setActiveRuntime(runtime);
+    let workspace: UserWorkspaceData = {
+      customAgents: [],
+      history: [],
+      oauthClients: [],
+      preferences: { backendPreference: 'auto' },
+      updatedAt: new Date().toISOString(),
+    };
+    try {
+      const wsRes = await fetchUserWorkspace(authedConfig);
+      workspace = wsRes.workspace;
+      setActiveRuntime(wsRes.runtime);
+    } catch {
+      // Proceed with login hydration even if workspace sync temporarily falls back
+    }
     setCustomAgents(workspace.customAgents || []);
     setHistory(workspace.history || []);
     const nextOAuth = workspace.oauthClients || [];
@@ -1159,7 +1178,14 @@ export default function App() {
       setBackendPreference(workspace.preferences.backendPreference);
     }
     if (workspace.preferences?.serverlessUrl) {
-      setServerlessUrl(workspace.preferences.serverlessUrl);
+      const savedUrl = workspace.preferences.serverlessUrl;
+      const currentHost = typeof window !== 'undefined' ? window.location.hostname.toLowerCase() : '';
+      const isCrossOriginDevUrl =
+        savedUrl.toLowerCase().includes('ais-dev-') &&
+        (!currentHost || !savedUrl.toLowerCase().includes(currentHost));
+      if (!isCrossOriginDevUrl) {
+        setServerlessUrl(savedUrl);
+      }
     }
     setPqcStrategyPref(
       workspace.preferences?.pqcStrategy || user.pqcStrategy || 'hybrid-ml-dsa-87'
