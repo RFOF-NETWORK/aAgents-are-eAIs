@@ -1,0 +1,50 @@
+{
+  "platform": "CodeTrace",
+  "owner": "@RFOF-NETWORK",
+  "version": "1.0.0",
+  "repository": "https://github.com/RFOF-NETWORK/aAgents-are-eAIs",
+  "githubPagesUrl": "https://rfof-network.github.io/aAgents-are-eAIs/",
+  "entrypoints": [
+    {
+      "id": "primary-web",
+      "label": "Haupt-Webportal (Full Cloud)",
+      "description": "Bestehender Hauptzugang mit Full-Cloud-API, Login und persistentem Workspace.",
+      "path": "/",
+      "query": ""
+    },
+    {
+      "id": "shared-web",
+      "label": "Geteilte App-URL (Analog)",
+      "description": "Permanenter paralleler Web-Link zum selben Kontosystem.",
+      "url": "https://ais-pre-xp3szmlbb7z46ezg5244mi-85045787027.europe-west2.run.app/?entry=shared-web"
+    },
+    {
+      "id": "github-pages",
+      "label": "GitHub Pages Parallel-Gateway",
+      "description": "Statischer GitHub-Pages-Einstieg, parallel und dauerhaft mit demselben Backend verknüpft.",
+      "url": "https://rfof-network.github.io/aAgents-are-eAIs/?entry=github-pages",
+      "query": "?entry=github-pages"
+    },
+    {
+      "id": "github-repo",
+      "label": "Entwickler Repo → System Einstieg",
+      "description": "Direkter Einstieg vom GitHub-Repository bzw. der Repo-Page in das eigene System.",
+      "url": "https://github.com/RFOF-NETWORK/aAgents-are-eAIs",
+      "query": "?entry=github-repo"
+    },
+    {
+      "id": "serverless-cloud",
+      "label": "Less Cloud (Serverless-Spiegel)",
+      "description": "Alternativer Cloud-Endpunkt über /serverless/api/* für Ausfallsicherheit.",
+      "path": "/",
+      "query": "?entry=serverless"
+    },
+    {
+      "id": "recovery-session",
+      "label": "Temporäre Wiederherstellungs-Session",
+      "description": "Isolierter Zweit-Account-Zugang für Einmal-Codes ohne andere Tabs abzumelden.",
+      "path": "/",
+      "query": "?entry=recovery"
+    }
+  ]
+}
