@@ -1202,6 +1202,20 @@ export default function App() {
     setAuthUser(user);
     setAuthToken(token);
     setWorkspaceHydrated(true);
+
+    // Parallel auto-connect: every Login automatically synchronizes the Cloud Session (Serverfull <-> Serverless)
+    void initOrSyncSession(authedConfig, { forceNew: false })
+      .then((sess) => {
+        setSessionId(sess.sessionId);
+        setSessionToken(sess.sessionToken);
+        setSessionStoreMode(sess.storeMode);
+        setActiveRuntime(sess.runtime);
+        setHeaderConnectMessage(
+          `Verbunden & eingeloggt als ${user.displayName} (${sess.runtime.toUpperCase()} · ${sess.storeMode})`
+        );
+        setTimeout(() => setHeaderConnectMessage(null), 5000);
+      })
+      .catch(() => {});
   };
 
   const handleLogin = async (usernameInput: string, passwordInput: string) => {
@@ -1772,32 +1786,96 @@ export default function App() {
     }
   };
 
-  const handleVerifyCloudConnect = async (mode: 'serverfull' | 'serverless'): Promise<string> => {
+  const handleVerifyCloudConnect = async (
+    mode: 'serverfull' | 'serverless',
+    autoLoginCredentials?: {
+      username?: string;
+      password?: string;
+      walletAddress?: string;
+      phrase?: string;
+    }
+  ): Promise<string> => {
+    const resolvedFallbackServerless =
+      mode === 'serverless' && !serverlessUrl.trim() && typeof window !== 'undefined'
+        ? isStaticDeploymentHost()
+          ? `${CLOUD_BACKEND_ORIGIN}/serverless`
+          : `${window.location.origin}/serverless`
+        : serverlessUrl;
+
     const testConfig: DualBackendConfig = {
       ...dualBackendConfig,
       preference: mode,
-      serverlessUrl:
-        mode === 'serverless' && !serverlessUrl.trim() && typeof window !== 'undefined'
-          ? `${window.location.origin}/serverless`
-          : serverlessUrl,
+      serverlessUrl: resolvedFallbackServerless,
     };
-    if (authToken) {
-      const res = await fetchAuthMe(testConfig);
-      setActiveRuntime(res.runtime);
-      if (mode === 'serverless' && !serverlessUrl.trim() && typeof window !== 'undefined') {
-        setServerlessUrl(`${window.location.origin}/serverless`);
+
+    // 1. If Connect is clicked while credentials or wallet phrase are entered in the parallel Login card, login + connect together!
+    if (!authToken && autoLoginCredentials?.username?.trim() && autoLoginCredentials?.password) {
+      setAuthLoading(true);
+      setAuthError(null);
+      try {
+        const res = await loginAccount(
+          autoLoginCredentials.username.trim(),
+          autoLoginCredentials.password,
+          testConfig
+        );
+        setBackendPreference(mode);
+        setActiveRuntime(res.runtime);
+        await hydrateWorkspaceForAuth(res.user, res.authToken);
+        return `Verbunden & automatisch eingeloggt als ${res.user.displayName} über ${res.runtime}.`;
+      } finally {
+        setAuthLoading(false);
       }
-      return `Verbunden als ${res.user.displayName} über ${res.runtime} (${res.authStoreMode || 'aktiv'})`;
     }
+
+    if (!authToken && autoLoginCredentials?.walletAddress?.trim() && autoLoginCredentials?.phrase?.trim()) {
+      setAuthLoading(true);
+      setAuthError(null);
+      try {
+        const res = await loginWithWallet(
+          autoLoginCredentials.walletAddress.trim(),
+          autoLoginCredentials.phrase.trim(),
+          testConfig
+        );
+        setBackendPreference(mode);
+        setActiveRuntime(res.runtime);
+        await hydrateWorkspaceForAuth(res.user, res.authToken);
+        return `Verbunden & per Wallet eingeloggt als ${res.user.displayName} über ${res.runtime}.`;
+      } finally {
+        setAuthLoading(false);
+      }
+    }
+
+    // 2. If an authToken is already active or persisted in localStorage, verify + automatically log in & hydrate!
+    const existingToken =
+      authToken ||
+      (typeof window !== 'undefined'
+        ? window.localStorage.getItem('codetrace_persistent_auth_token') || ''
+        : '');
+    if (existingToken) {
+      const authedTestConfig: DualBackendConfig = { ...testConfig, authToken: existingToken };
+      const [res, sess] = await Promise.all([
+        fetchAuthMe(authedTestConfig),
+        initOrSyncSession(authedTestConfig, { forceNew: false }).catch(() => null),
+      ]);
+      setActiveRuntime(res.runtime);
+      if (sess) {
+        setSessionId(sess.sessionId);
+        setSessionToken(sess.sessionToken);
+        setSessionStoreMode(sess.storeMode);
+      }
+      if (!authUser || !workspaceHydrated) {
+        await hydrateWorkspaceForAuth(res.user, existingToken);
+      }
+      return `Verbunden & eingeloggt als ${res.user.displayName} über ${res.runtime} (${res.authStoreMode || 'aktiv'})`;
+    }
+
+    // 3. Otherwise connect the Cloud session & prepare parallel login
     const sess = await initOrSyncSession(testConfig, { forceNew: false });
     setSessionId(sess.sessionId);
     setSessionToken(sess.sessionToken);
     setSessionStoreMode(sess.storeMode);
     setActiveRuntime(sess.runtime);
-    if (mode === 'serverless' && !serverlessUrl.trim() && typeof window !== 'undefined') {
-      setServerlessUrl(`${window.location.origin}/serverless`);
-    }
-    return `Cloud erreichbar über ${sess.runtime} (${sess.storeMode}) — bitte noch anmelden oder System-Wallet verbinden.`;
+    return `Cloud erreichbar über ${sess.runtime} (${sess.storeMode}) — gib links Login-Daten ein oder klicke oben auf „System-Wallet verbinden & eintreten“, um dich direkt einzuloggen.`;
   };
 
   const handleHeaderConnect = async () => {
