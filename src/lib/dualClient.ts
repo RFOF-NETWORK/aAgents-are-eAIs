@@ -75,9 +75,21 @@ export function resolveCandidateBases(config: DualBackendConfig): Array<{
   baseUrl: string;
 }> {
   const cleanServerless = sanitizeBaseUrl(config.serverlessUrl) || '';
-  const serverfullEntry = { label: 'serverfull' as const, baseUrl: '' };
+  let envRemoteBase = '';
+  if (typeof import.meta !== 'undefined' && (import.meta as { env?: Record<string, string> }).env?.VITE_BACKEND_API_URL) {
+    envRemoteBase = sanitizeBaseUrl((import.meta as { env?: Record<string, string> }).env!.VITE_BACKEND_API_URL) || '';
+  }
+  if (!envRemoteBase && typeof window !== 'undefined') {
+    const paramApi = new URLSearchParams(window.location.search).get('api');
+    if (paramApi) {
+      envRemoteBase = sanitizeBaseUrl(paramApi) || '';
+    }
+  }
+  const serverfullEntry = { label: 'serverfull' as const, baseUrl: envRemoteBase };
   const serverlessEntry = cleanServerless
     ? { label: 'serverless' as const, baseUrl: cleanServerless }
+    : envRemoteBase
+    ? { label: 'serverless' as const, baseUrl: `${envRemoteBase}/serverless` }
     : null;
 
   if (config.preference === 'serverless') {
@@ -573,6 +585,7 @@ export async function dismissRecoveryInboxMessageRemote(
 export async function updateAccountPasswordRemote(
   params: {
     target?: 'self' | 'partner';
+    targetUserKey?: string;
     newPassword: string;
     otherAccountPassword?: string;
   },
@@ -1066,13 +1079,20 @@ export async function fetchAuthMe(
     },
     config
   );
-  const data = (await response.json()) as {
+  const data = (await response.json().catch(() => ({}))) as {
     user?: AuthUser;
     authStoreMode?: string;
+    code?: string;
     error?: string;
   };
   if (!response.ok || !data.user) {
-    throw new Error(data.error || 'Sitzung nicht autorisiert.');
+    const err = new Error(data.error || 'Sitzung nicht autorisiert.') as Error & {
+      statusCode?: number;
+      code?: string;
+    };
+    err.statusCode = response.status;
+    err.code = data.code;
+    throw err;
   }
   return { user: data.user, runtime, authStoreMode: data.authStoreMode };
 }

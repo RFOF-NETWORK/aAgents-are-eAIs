@@ -327,6 +327,13 @@ export interface AuthUser {
   isRecoveryAccount?: boolean;
   recoveryForUserKey?: string;
   recoveryForUsername?: string;
+  secondaryAccounts?: Array<{
+    userKey: string;
+    username: string;
+    displayName: string;
+    role: 'recovery' | 'third';
+    linkedAt: string;
+  }>;
   needsPasswordReset?: boolean;
 }
 
@@ -348,6 +355,16 @@ export interface PasswordHistoryEntryView {
     | 'link';
 }
 
+export interface LinkedSubAccountVaultEntry {
+  userKey: string;
+  username: string;
+  displayName: string;
+  role: 'primary' | 'recovery' | 'third';
+  hasPassword: boolean;
+  password?: string;
+  passwordHistory?: PasswordHistoryEntryView[];
+}
+
 export interface AccountVaultInfo {
   userKey: string;
   username: string;
@@ -357,6 +374,7 @@ export interface AccountVaultInfo {
   ownPasswordHistory?: PasswordHistoryEntryView[];
   hasWallet: boolean;
   walletAddress?: string;
+  walletLocked?: boolean;
   recoveryPhrase?: string;
   pqcStrategy: PqcStrategyId;
   authMethod: 'password' | 'wallet' | 'dual';
@@ -367,15 +385,8 @@ export interface AccountVaultInfo {
   isRecoveryAccount?: boolean;
   recoveryForUsername?: string;
   requiresOtherAccountPassword?: boolean;
-  partnerAccount?: {
-    userKey: string;
-    username: string;
-    displayName: string;
-    role: 'primary' | 'recovery';
-    hasPassword: boolean;
-    password?: string;
-    passwordHistory?: PasswordHistoryEntryView[];
-  };
+  partnerAccount?: LinkedSubAccountVaultEntry;
+  additionalAccounts?: LinkedSubAccountVaultEntry[];
 }
 
 export interface OAuthAppClient {

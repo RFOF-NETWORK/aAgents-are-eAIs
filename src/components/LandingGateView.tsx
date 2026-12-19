@@ -1,7 +1,11 @@
 import { useEffect, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
   Cloud,
+  Copy,
+  GitBranch,
+  Globe,
   KeyRound,
   Link2,
   Lock,
@@ -38,6 +42,9 @@ interface LandingGateViewProps {
     code: string;
     newPassword?: string;
   }) => Promise<void>;
+  onOpenTempRecovery?: () => void;
+  entryChannel?: string;
+  onDismissEntryChannel?: () => void;
   onVerifyConnection: (targetMode: 'serverfull' | 'serverless') => Promise<string>;
   liveChainHeight: number;
   headerConnectMessage: string | null;
@@ -64,6 +71,9 @@ export function LandingGateView({
   onWalletRegister,
   onRequestRecoveryCode,
   onVerifyRecoveryCode,
+  onOpenTempRecovery,
+  entryChannel,
+  onDismissEntryChannel,
   onVerifyConnection,
   liveChainHeight,
   headerConnectMessage,
@@ -96,6 +106,7 @@ export function LandingGateView({
 
   const [isTestingConnect, setIsTestingConnect] = useState(false);
   const [connectMessage, setConnectMessage] = useState<string | null>(null);
+  const [copiedEntryId, setCopiedEntryId] = useState<string | null>(null);
 
   useEffect(() => {
     if (headerConnectMessage) {
@@ -197,6 +208,32 @@ export function LandingGateView({
           >
             Verstanden
           </button>
+        </div>
+      )}
+
+      {entryChannel && (
+        <div
+          role="status"
+          className="rounded-xl border border-blue-200 bg-blue-50 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs text-blue-950"
+        >
+          <span className="leading-relaxed">
+            {entryChannel === 'github-pages'
+              ? 'Verbundener GitHub-Pages-Parallelzugang aktiv — dein Konto, Workspace und Login-Status sind dauerhaft mit dem Hauptportal synchron.'
+              : entryChannel === 'github-repo'
+              ? 'Entwickler-Einstieg aus dem Repository aktiv — melde dich an oder verbinde deine Wallet, um direkt in dein eigenes System zu gelangen.'
+              : entryChannel === 'serverless'
+              ? 'Less-Cloud-Spiegelzugang aktiv — identische Konten und persistenter Login über /serverless/api/*.'
+              : `Paralleler Web-Einstieg aktiv (${entryChannel}) — dauerhaft mit demselben Kontosystem verknüpft.`}
+          </span>
+          {onDismissEntryChannel && (
+            <button
+              type="button"
+              onClick={onDismissEntryChannel}
+              className="text-xs font-semibold text-blue-800 underline hover:text-blue-950 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Schließen
+            </button>
+          )}
         </div>
       )}
 
@@ -593,7 +630,7 @@ export function LandingGateView({
 
                     {recoveryStage === 'verify' && (
                       <p className="text-[11px] text-slate-600 leading-relaxed">
-                        Tipp: Lass diesen Tab hier offen. Öffne einen neuen Browser-Tab, melde dich in deinem Zweit-Account an (für RFOF-NETWORK: <strong>@Satoramys</strong>), kopiere den Einmal-Code und füge ihn hier ein. Der Zweit-Account wird dabei automatisch ausgeloggt.
+                        Nach dem Absenden wirst du automatisch in die isolierte temporäre Wiederherstellungs-Session weitergeleitet. Dort meldest du dich im Zweit-Account an (für RFOF-NETWORK: <strong>@Satoramy</strong> oder <strong>@Satoramys</strong>), übernimmst den Einmal-Code und kommst dauerhaft in deinen Haupt-Account — ohne andere Tabs auszuloggen.
                       </p>
                     )}
                   </div>
@@ -661,10 +698,10 @@ export function LandingGateView({
 
                   {authMode === 'register' && (
                     <div className="space-y-2.5">
-                      {username.trim().replace(/^@+/, '').toLowerCase() === 'satoramys' && (
-                        <div className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-950 leading-relaxed">
-                          <strong>Admin-Ausnahme aktiv:</strong>{' '}
-                          <strong>@Satoramys</strong> wird einmalig direkt als Zweit-Account erstellt, mit deinem gewählten Passwort verschlüsselt im Haupt-Account <strong>@RFOF-NETWORK</strong> verknüpft und danach für alle anderen Registrierungen gesperrt. Wähle ein anderes Passwort als für @RFOF-NETWORK.
+                      {['satoramys', 'satoramy'].includes(username.trim().replace(/^@+/, '').toLowerCase()) && (
+                        <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950 leading-relaxed">
+                          <strong>Geschützter System-Name:</strong>{' '}
+                          <strong>@{username.trim().replace(/^@+/, '')}</strong> kann nicht über die öffentliche Registrierung angelegt werden. Melde dich zuerst in <strong>@RFOF-NETWORK</strong> an und erstelle <strong>@Satoramys</strong> dort direkt in den Settings als Dritt-Account.
                         </div>
                       )}
                       <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer">
@@ -875,6 +912,111 @@ export function LandingGateView({
             </div>
           </div>
         )}
+      </section>
+
+      {/* SECTION 3: Parallel & Permanently Linked Entry Gateways (Web + Serverless + GitHub Pages + Repo) */}
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-6 py-4 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900">
+              Parallele Zugangswege &amp; GitHub Pages Gateway
+            </h2>
+            <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+              Alle Eingänge nutzen dauerhaft dasselbe Kontosystem. Einmal eingeloggt bleibst du beim Neuladen und in neuen Tabs angemeldet, bis du aktiv auf Logout klickst.
+            </p>
+          </div>
+          {onOpenTempRecovery && (
+            <button
+              type="button"
+              onClick={onOpenTempRecovery}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-blue-700 bg-white border border-slate-200 rounded-lg hover:bg-blue-50 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Temporäre Recovery-Session öffnen</span>
+            </button>
+          )}
+        </div>
+
+        <div className="p-6 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+          {[
+            {
+              id: 'primary-web',
+              title: 'Web-Hauptportal',
+              desc: 'Full-Cloud-Zugang mit direktem Login, Wallet & Settings.',
+              query: '?entry=web',
+              icon: Globe,
+            },
+            {
+              id: 'github-pages',
+              title: 'GitHub Pages (Parallel)',
+              desc: 'Statischer Pages-Einstieg, analog & dauerhaft verknüpft.',
+              query: '?entry=github-pages',
+              icon: Server,
+            },
+            {
+              id: 'github-repo',
+              title: 'Entwickler Repo → System',
+              desc: 'Direkt vom GitHub-Repo / Page ins eigene System.',
+              query: '?entry=github-repo',
+              icon: GitBranch,
+            },
+            {
+              id: 'serverless',
+              title: 'Less Cloud (Spiegel)',
+              desc: 'Paralleler Serverless-Endpunkt über /serverless/api/*.',
+              query: '?entry=serverless',
+              icon: Cloud,
+            },
+          ].map((item) => {
+            const Icon = item.icon;
+            const href =
+              typeof window !== 'undefined'
+                ? `${window.location.origin}${window.location.pathname}${item.query}`
+                : `/${item.query}`;
+            return (
+              <div
+                key={item.id}
+                className="border border-slate-200 rounded-lg p-4 bg-slate-50/40 flex flex-col justify-between gap-3"
+              >
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
+                    <Icon className="w-4 h-4 text-blue-700 shrink-0" aria-hidden="true" />
+                    <span>{item.title}</span>
+                  </div>
+                  <p className="text-[11px] text-slate-600 leading-relaxed">{item.desc}</p>
+                </div>
+                <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200/70">
+                  <a
+                    href={item.query}
+                    className="text-[11px] font-semibold text-blue-700 hover:underline whitespace-nowrap"
+                  >
+                    Zugang öffnen
+                  </a>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(href);
+                        setCopiedEntryId(item.id);
+                        window.setTimeout(() => setCopiedEntryId(null), 1600);
+                      } catch {
+                        // Clipboard optional
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] text-slate-600 hover:text-slate-900 cursor-pointer whitespace-nowrap"
+                  >
+                    {copiedEntryId === item.id ? (
+                      <Check className="w-3 h-3 text-emerald-700" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                    <span>{copiedEntryId === item.id ? 'Kopiert' : 'Link kopieren'}</span>
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
       </section>
     </div>
   );

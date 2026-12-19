@@ -42,6 +42,7 @@ import { MiniTutorialPopup, type MiniTutorialState } from './components/MiniTuto
 import { RecoveryAccountModal } from './components/RecoveryAccountModal';
 import { RecoveryInboxBanner } from './components/RecoveryInboxBanner';
 import { SettingsView } from './components/SettingsView';
+import { TempRecoverySessionView } from './components/TempRecoverySessionView';
 import { BUILTIN_AGENTS } from './lib/agentTemplates';
 import {
   anchorBlockchainBlock,
@@ -290,10 +291,29 @@ export default function App() {
   const [ecosystemStats, setEcosystemStats] = useState<EcosystemPublicStats | null>(null);
   const [ecosystemStatsLoading, setEcosystemStatsLoading] = useState(false);
 
-  // Strict per-user Authentication & Private Workspace (Auth token strictly held in React memory)
+  // Persistent per-user Authentication & Private Workspace (stays logged in across reloads/tabs until Logout)
   const [centerFocus, setCenterFocus] = useState<'login' | 'connect'>('login');
-  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
-  const [authToken, setAuthToken] = useState<string>('');
+  const [authUser, setAuthUser] = useState<AuthUser | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const savedToken = window.localStorage.getItem('codetrace_persistent_auth_token');
+      const savedUser = window.localStorage.getItem('codetrace_persistent_auth_user');
+      if (savedToken && savedUser) {
+        return JSON.parse(savedUser) as AuthUser;
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return null;
+  });
+  const [authToken, setAuthToken] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    try {
+      return window.localStorage.getItem('codetrace_persistent_auth_token') || '';
+    } catch {
+      return '';
+    }
+  });
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [workspaceHydrated, setWorkspaceHydrated] = useState(false);
@@ -306,6 +326,39 @@ export default function App() {
   const [recoveryInboxLoading, setRecoveryInboxLoading] = useState(false);
   const [recoveryModalOpenManual, setRecoveryModalOpenManual] = useState(false);
   const [autoLogoutNotice, setAutoLogoutNotice] = useState<string | null>(null);
+  const [entryChannel, setEntryChannel] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    return new URLSearchParams(window.location.search).get('entry') || '';
+  });
+  const [tempRecoveryFlow, setTempRecoveryFlow] = useState<{
+    active: boolean;
+    primaryUsername: string;
+    statusMessage?: string | null;
+  } | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const entryParam = new URLSearchParams(window.location.search).get('entry');
+      if (entryParam === 'recovery') {
+        return { active: true, primaryUsername: '', statusMessage: null };
+      }
+      const raw = window.sessionStorage.getItem('codetrace_temp_recovery_flow');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as {
+        active?: boolean;
+        primaryUsername?: string;
+        statusMessage?: string | null;
+      };
+      return parsed?.active
+        ? {
+            active: true,
+            primaryUsername: parsed.primaryUsername || '',
+            statusMessage: parsed.statusMessage || null,
+          }
+        : null;
+    } catch {
+      return null;
+    }
+  });
 
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [customAgents, setCustomAgents] = useState<CustomAgentProfile[]>(() => [
@@ -1111,6 +1164,14 @@ export default function App() {
     setPqcStrategyPref(
       workspace.preferences?.pqcStrategy || user.pqcStrategy || 'hybrid-ml-dsa-87'
     );
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem('codetrace_persistent_auth_token', token);
+        window.localStorage.setItem('codetrace_persistent_auth_user', JSON.stringify(user));
+      } catch {
+        // Ignore storage errors
+      }
+    }
     setAutoLogoutNotice(null);
     setAuthUser(user);
     setAuthToken(token);
@@ -1212,6 +1273,14 @@ export default function App() {
       setActiveRuntime(res.runtime);
       setAuthUser(res.user);
       setAuthToken(res.authToken);
+      if (typeof window !== 'undefined') {
+        try {
+          window.localStorage.setItem('codetrace_persistent_auth_token', res.authToken);
+          window.localStorage.setItem('codetrace_persistent_auth_user', JSON.stringify(res.user));
+        } catch {
+          // Ignore storage errors
+        }
+      }
       setAccountVault(res.vault);
       if (res.vault.walletAddress) {
         handleSecretsDetected([
@@ -1331,6 +1400,14 @@ export default function App() {
   };
 
   const resetLocalAuthSession = (notice?: string) => {
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.removeItem('codetrace_persistent_auth_token');
+        window.localStorage.removeItem('codetrace_persistent_auth_user');
+      } catch {
+        // Ignore storage errors
+      }
+    }
     setWorkspaceHydrated(false);
     setAuthUser(null);
     setAuthToken('');
@@ -1385,17 +1462,52 @@ export default function App() {
       prev
         ? {
             ...prev,
-            recoveryUsername: res.recoveryAccount.username,
-            recoveryDisplayName: res.recoveryAccount.displayName,
+            recoveryUsername: prev.recoveryUsername || res.recoveryAccount.username,
+            recoveryDisplayName: prev.recoveryDisplayName || res.recoveryAccount.displayName,
           }
         : prev
     );
+    try {
+      const vaultRes = await fetchUserVault(dualBackendConfig);
+      setAccountVault(vaultRes.vault);
+    } catch {
+      // Non-fatal
+    }
     void handleRefreshChain(selectedChainNetwork).catch(() => {});
+  };
+
+  const openTempRecoveryFlow = (primaryUsername: string, statusMessage?: string | null) => {
+    const next = {
+      active: true,
+      primaryUsername,
+      statusMessage: statusMessage || null,
+    };
+    setTempRecoveryFlow(next);
+    if (typeof window !== 'undefined') {
+      try {
+        window.sessionStorage.setItem('codetrace_temp_recovery_flow', JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+    }
+  };
+
+  const closeTempRecoveryFlow = () => {
+    setTempRecoveryFlow(null);
+    if (typeof window !== 'undefined') {
+      try {
+        window.sessionStorage.removeItem('codetrace_temp_recovery_flow');
+      } catch {
+        // Ignore storage errors
+      }
+    }
   };
 
   const handleRequestRecoveryCode = async (usernameInput: string): Promise<string> => {
     const res = await requestPasswordRecoveryRemote(usernameInput, dualBackendConfig);
     setActiveRuntime(res.runtime);
+    // Automatically redirect into isolated temporary recovery-session view
+    openTempRecoveryFlow(usernameInput.trim(), res.message);
     return res.message;
   };
 
@@ -1419,6 +1531,7 @@ export default function App() {
         // Non-fatal if BroadcastChannel unavailable
       }
     }
+    closeTempRecoveryFlow();
     await hydrateWorkspaceForAuth(res.user, res.authToken);
   };
 
@@ -1434,6 +1547,7 @@ export default function App() {
 
   const handleUpdateAccountPassword = async (params: {
     target?: 'self' | 'partner';
+    targetUserKey?: string;
     newPassword: string;
     otherAccountPassword?: string;
   }) => {
@@ -1467,6 +1581,80 @@ export default function App() {
       bc?.close();
     };
   }, [authUser]);
+
+  // Keep user permanently logged in across page reloads and new tabs; only clear on explicit Logout or server 401
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (entryChannel === 'serverless') {
+      setBackendPreference('serverless');
+    }
+    const savedToken = window.localStorage.getItem('codetrace_persistent_auth_token');
+    if (savedToken && !workspaceHydrated) {
+      let active = true;
+      const bootConfig: DualBackendConfig = {
+        preference: backendPreference,
+        serverlessUrl,
+        sessionToken: '',
+        sessionId: '',
+        githubToken: '',
+        authToken: savedToken,
+      };
+      void fetchAuthMe(bootConfig)
+        .then(async (res) => {
+          if (!active) return;
+          setActiveRuntime(res.runtime);
+          await hydrateWorkspaceForAuth(res.user, savedToken);
+        })
+        .catch((err) => {
+          if (!active) return;
+          const e = err as { statusCode?: number; code?: string };
+          if (e?.statusCode === 401) {
+            resetLocalAuthSession(
+              e?.code === 'RECOVERY_AUTO_LOGOUT'
+                ? 'Dein Zweit-Account wurde automatisch abgemeldet, da dein Haupt-Account über den Einmal-Code angemeldet wurde.'
+                : undefined
+            );
+          }
+          // For offline / transient errors: intentionally keep persistent session alive!
+        });
+      return () => {
+        active = false;
+      };
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Synchronize login / explicit Logout cleanly across all open browser tabs
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key !== 'codetrace_persistent_auth_token') return;
+      if (!ev.newValue) {
+        if (authToken) {
+          resetLocalAuthSession();
+        }
+        return;
+      }
+      if (ev.newValue !== authToken) {
+        const nextToken = ev.newValue;
+        void fetchAuthMe({
+          preference: backendPreference,
+          serverlessUrl,
+          sessionToken,
+          sessionId,
+          githubToken,
+          authToken: nextToken,
+        })
+          .then((res) => hydrateWorkspaceForAuth(res.user, nextToken))
+          .catch(() => {
+            // Do not force logout on transient error
+          });
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authToken, backendPreference, serverlessUrl, sessionToken, sessionId, githubToken]);
 
   useEffect(() => {
     if (!authUser || !authToken) return;
@@ -2314,7 +2502,15 @@ export default function App() {
       </header>
 
       <main className="flex-1 w-full max-w-[1380px] mx-auto px-4 sm:px-6 py-8">
-        {!authUser ? (
+        {tempRecoveryFlow?.active ? (
+          <TempRecoverySessionView
+            primaryUsername={tempRecoveryFlow.primaryUsername}
+            initialStatusMessage={tempRecoveryFlow.statusMessage}
+            backendConfig={dualBackendConfig}
+            onVerifyRecoveryCode={handleVerifyRecoveryCode}
+            onCancel={closeTempRecoveryFlow}
+          />
+        ) : !authUser ? (
           <LandingGateView
             centerFocus={centerFocus}
             onChangeFocus={setCenterFocus}
@@ -2329,6 +2525,9 @@ export default function App() {
             onWalletRegister={handleWalletRegister}
             onRequestRecoveryCode={handleRequestRecoveryCode}
             onVerifyRecoveryCode={handleVerifyRecoveryCode}
+            onOpenTempRecovery={() => openTempRecoveryFlow('')}
+            entryChannel={entryChannel}
+            onDismissEntryChannel={() => setEntryChannel('')}
             onVerifyConnection={handleVerifyCloudConnect}
             liveChainHeight={chainStatus?.blockHeight ?? 6}
             headerConnectMessage={headerConnectMessage}

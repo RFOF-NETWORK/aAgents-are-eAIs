@@ -46,6 +46,7 @@ interface SettingsViewProps {
   }) => Promise<void>;
   onUpdatePassword: (params: {
     target?: 'self' | 'partner';
+    targetUserKey?: string;
     newPassword: string;
     otherAccountPassword?: string;
   }) => Promise<void>;
@@ -157,13 +158,19 @@ export function SettingsView({
   const [revealPhrase, setRevealPhrase] = useState(false);
   const [revealOwnPassword, setRevealOwnPassword] = useState(false);
   const [revealPartnerPassword, setRevealPartnerPassword] = useState(false);
+  const [revealAdditionalIds, setRevealAdditionalIds] = useState<Record<string, boolean>>({});
   const [revealedHistoryIds, setRevealedHistoryIds] = useState<Record<string, boolean>>({});
   const [showOwnHistory, setShowOwnHistory] = useState(false);
   const [showPartnerHistory, setShowPartnerHistory] = useState(false);
+  const [showAdditionalHistory, setShowAdditionalHistory] = useState<Record<string, boolean>>({});
   const [ownHistoryFilter, setOwnHistoryFilter] = useState<'all' | 'ownmanuellcode' | 'einmalcode'>('all');
   const [partnerHistoryFilter, setPartnerHistoryFilter] = useState<'all' | 'ownmanuellcode' | 'einmalcode'>('all');
+  const [additionalHistoryFilter, setAdditionalHistoryFilter] = useState<
+    Record<string, 'all' | 'ownmanuellcode' | 'einmalcode'>
+  >({});
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [pwTarget, setPwTarget] = useState<'self' | 'partner'>('self');
+  const [pwTargetUserKey, setPwTargetUserKey] = useState<string | undefined>(undefined);
   const [pwOtherVerify, setPwOtherVerify] = useState('');
   const [pwNewValue, setPwNewValue] = useState('');
   const [credUsername, setCredUsername] = useState('');
@@ -466,7 +473,9 @@ export function SettingsView({
                     ? accountVault.ownPassword
                     : '••••••••••••'
                   : authUser.hasPassword
-                  ? '•••••••••••• (Nach nächstem Passwort-Login sichtbar)'
+                  ? authUser.isRecoveryAccount
+                    ? '•••••••••••• (Wird im Haupt-Account verwaltet)'
+                    : '•••••••••••• (Nach nächstem Passwort-Login sichtbar)'
                   : 'Nicht konfiguriert'}
               </div>
 
@@ -522,7 +531,9 @@ export function SettingsView({
                       ? accountVault.partnerAccount.password
                       : '••••••••••••'
                     : accountVault.partnerAccount.hasPassword
-                    ? '•••••••••••• (Nach Login im Partner-Account sichtbar)'
+                    ? authUser.isRecoveryAccount
+                      ? '•••••••••••• (Wird im Haupt-Account verwaltet)'
+                      : '•••••••••••• (Nach Login im Partner-Account sichtbar)'
                     : 'Noch kein Passwort gesetzt'}
                 </div>
 
@@ -539,19 +550,133 @@ export function SettingsView({
                   })}
               </div>
             )}
+
+            {accountVault?.additionalAccounts &&
+              accountVault.additionalAccounts.map((extra) => {
+                const isRevealedExtra = Boolean(revealAdditionalIds[extra.userKey]);
+                const roleLabel =
+                  extra.role === 'third'
+                    ? 'Dritt-Account'
+                    : extra.role === 'recovery'
+                    ? 'Zweit-Account'
+                    : 'Haupt-Account';
+                return (
+                  <div
+                    key={extra.userKey}
+                    className="p-3 bg-indigo-50/50 border border-indigo-200 rounded-lg space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-indigo-950">
+                      <span className="font-medium">
+                        Verknüpfter {roleLabel}: <strong>{extra.displayName}</strong>
+                      </span>
+                      {extra.password && (
+                        <div className="flex items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setRevealAdditionalIds((p) => ({
+                                ...p,
+                                [extra.userKey]: !p[extra.userKey],
+                              }))
+                            }
+                            className="inline-flex items-center gap-1 text-slate-700 hover:text-slate-900 cursor-pointer"
+                          >
+                            {isRevealedExtra ? (
+                              <EyeOff className="w-3.5 h-3.5" />
+                            ) : (
+                              <Eye className="w-3.5 h-3.5" />
+                            )}
+                            <span>{isRevealedExtra ? 'Verbergen' : 'Anzeigen'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleCopyText(`extraPw-${extra.userKey}`, extra.password || '')
+                            }
+                            className="inline-flex items-center gap-1 text-blue-700 hover:underline cursor-pointer"
+                          >
+                            {copiedField === `extraPw-${extra.userKey}` ? (
+                              <Check className="w-3 h-3" />
+                            ) : (
+                              <Copy className="w-3 h-3" />
+                            )}
+                            <span>
+                              {copiedField === `extraPw-${extra.userKey}` ? 'Kopiert' : 'Kopieren'}
+                            </span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                    <div className="font-mono font-semibold text-slate-900 break-all">
+                      {extra.password
+                        ? isRevealedExtra
+                          ? extra.password
+                          : '••••••••••••'
+                        : extra.hasPassword
+                        ? authUser.isRecoveryAccount
+                          ? '•••••••••••• (Wird im Haupt-Account verwaltet)'
+                          : '•••••••••••• (Nach Login im Partner-Account sichtbar)'
+                        : 'Noch kein Passwort gesetzt'}
+                    </div>
+                    {extra.passwordHistory &&
+                      extra.passwordHistory.length > 0 &&
+                      renderHistoryPanel({
+                        entries: extra.passwordHistory,
+                        label: `Passwort-Verlauf von ${extra.displayName}`,
+                        isOpen: Boolean(showAdditionalHistory[extra.userKey]),
+                        onToggle: () =>
+                          setShowAdditionalHistory((p) => ({
+                            ...p,
+                            [extra.userKey]: !p[extra.userKey],
+                          })),
+                        filter: additionalHistoryFilter[extra.userKey] || 'all',
+                        onChangeFilter: (next) =>
+                          setAdditionalHistoryFilter((p) => ({ ...p, [extra.userKey]: next })),
+                        accent: 'blue',
+                      })}
+                  </div>
+                );
+              })}
           </div>
 
-          {authUser.hasPassword ? (
+          {authUser.isRecoveryAccount ? (
+            <div className="p-3.5 bg-blue-50 border border-blue-200 rounded-lg text-xs text-blue-950 leading-relaxed space-y-1">
+              <div className="font-semibold">
+                Zweit-/Dritt-Account von @{authUser.recoveryForUsername || 'deinem Haupt-Account'}
+              </div>
+              <p>
+                Dieser Account ist als Wiederherstellungs-Postfach erkannt und bereits fest mit{' '}
+                <strong>@{authUser.recoveryForUsername || 'deinem Haupt-Account'}</strong> verknüpft. Alle Einstellungen, Passwörter und Verläufe werden ausschließlich im Haupt-Account verwaltet — hier musst du nichts weiter verknüpfen oder ändern.
+              </p>
+            </div>
+          ) : authUser.hasPassword ? (
+            (() => {
+              const selectablePartner =
+                pwTarget === 'partner' && pwTargetUserKey
+                  ? [
+                      ...(accountVault?.partnerAccount ? [accountVault.partnerAccount] : []),
+                      ...(accountVault?.additionalAccounts || []),
+                    ].find((a) => a.userKey === pwTargetUserKey) || accountVault?.partnerAccount
+                  : accountVault?.partnerAccount;
+              const selectedDisplayName =
+                pwTarget === 'partner' && selectablePartner
+                  ? selectablePartner.displayName
+                  : authUser.displayName;
+              return (
             <div className="space-y-2.5 pt-2 border-t border-slate-100">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-xs font-medium text-slate-800">
                   Passwort ändern (Gegenkonto-Bestätigung erforderlich)
                 </div>
-                {accountVault?.partnerAccount && (
-                  <div className="inline-flex items-center gap-1 p-0.5 bg-slate-100 rounded-md">
+                {(accountVault?.partnerAccount ||
+                  (accountVault?.additionalAccounts && accountVault.additionalAccounts.length > 0)) && (
+                  <div className="inline-flex flex-wrap items-center gap-1 p-0.5 bg-slate-100 rounded-md">
                     <button
                       type="button"
-                      onClick={() => setPwTarget('self')}
+                      onClick={() => {
+                        setPwTarget('self');
+                        setPwTargetUserKey(undefined);
+                      }}
                       className={`px-2 py-1 text-[11px] font-medium rounded cursor-pointer whitespace-nowrap shrink-0 ${
                         pwTarget === 'self'
                           ? 'bg-white text-slate-900 shadow-xs'
@@ -560,17 +685,41 @@ export function SettingsView({
                     >
                       {authUser.displayName}
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => setPwTarget('partner')}
-                      className={`px-2 py-1 text-[11px] font-medium rounded cursor-pointer whitespace-nowrap shrink-0 ${
-                        pwTarget === 'partner'
-                          ? 'bg-white text-slate-900 shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      {accountVault.partnerAccount.displayName}
-                    </button>
+                    {accountVault?.partnerAccount && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPwTarget('partner');
+                          setPwTargetUserKey(accountVault.partnerAccount?.userKey);
+                        }}
+                        className={`px-2 py-1 text-[11px] font-medium rounded cursor-pointer whitespace-nowrap shrink-0 ${
+                          pwTarget === 'partner' &&
+                          (!pwTargetUserKey ||
+                            pwTargetUserKey === accountVault.partnerAccount.userKey)
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {accountVault.partnerAccount.displayName}
+                      </button>
+                    )}
+                    {accountVault?.additionalAccounts?.map((extra) => (
+                      <button
+                        key={extra.userKey}
+                        type="button"
+                        onClick={() => {
+                          setPwTarget('partner');
+                          setPwTargetUserKey(extra.userKey);
+                        }}
+                        className={`px-2 py-1 text-[11px] font-medium rounded cursor-pointer whitespace-nowrap shrink-0 ${
+                          pwTarget === 'partner' && pwTargetUserKey === extra.userKey
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {extra.displayName}
+                      </button>
+                    ))}
                   </div>
                 )}
               </div>
@@ -596,11 +745,7 @@ export function SettingsView({
                   type="password"
                   value={pwNewValue}
                   onChange={(e) => setPwNewValue(e.target.value)}
-                  placeholder={`Neues Passwort für ${
-                    pwTarget === 'partner' && accountVault?.partnerAccount
-                      ? accountVault.partnerAccount.displayName
-                      : authUser.displayName
-                  } (mind. 8 Zeichen)`}
+                  placeholder={`Neues Passwort für ${selectedDisplayName} (mind. 8 Zeichen)`}
                   autoComplete="new-password"
                   className="px-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-900"
                 />
@@ -615,6 +760,7 @@ export function SettingsView({
                   try {
                     await onUpdatePassword({
                       target: pwTarget,
+                      targetUserKey: pwTarget === 'partner' ? selectablePartner?.userKey : undefined,
                       newPassword: pwNewValue,
                       otherAccountPassword: pwOtherVerify,
                     });
@@ -622,11 +768,7 @@ export function SettingsView({
                     setPwNewValue('');
                     setVaultFeedbackError(false);
                     setVaultFeedback(
-                      `Passwort von ${
-                        pwTarget === 'partner' && accountVault?.partnerAccount
-                          ? accountVault.partnerAccount.displayName
-                          : authUser.displayName
-                      } wurde nach Bestätigung aktualisiert und verschlüsselt im Tresor gespeichert.`
+                      `Passwort von ${selectedDisplayName} wurde nach Bestätigung aktualisiert und verschlüsselt im Tresor gespeichert.`
                     );
                   } catch (err) {
                     setVaultFeedbackError(true);
@@ -643,6 +785,8 @@ export function SettingsView({
                 <span>Passwort sicher aktualisieren</span>
               </button>
             </div>
+              );
+            })()
           ) : (
             <div className="space-y-2 pt-1">
               <div className="text-xs font-medium text-slate-700">
@@ -704,7 +848,11 @@ export function SettingsView({
               <span>System-Krypto-Wallet &amp; Recovery-Phrase</span>
             </div>
             <span className="text-[11px] font-medium text-emerald-700">
-              {authUser.hasWallet ? 'AES-256-GCM geschützt' : 'Optional verknüpfbar'}
+              {authUser.isRfofNetwork || accountVault?.walletLocked
+                ? 'Feste System-Wallet · Gesperrt'
+                : authUser.hasWallet
+                ? 'AES-256-GCM geschützt'
+                : 'Optional verknüpfbar'}
             </span>
           </div>
 
@@ -766,6 +914,15 @@ export function SettingsView({
                     : 'Wird vom Tresor geladen...'}
                 </div>
               </div>
+              {(authUser.isRfofNetwork || accountVault?.walletLocked) && (
+                <div className="p-2.5 bg-blue-50 border border-blue-200 rounded-lg text-[11px] text-blue-950 leading-relaxed">
+                  Dies ist die feste, ursprüngliche System-Wallet von <strong>@RFOF-NETWORK</strong>. Es kann keine neue Wallet generiert oder überschrieben werden.
+                </div>
+              )}
+            </div>
+          ) : authUser.isRfofNetwork || accountVault?.walletLocked ? (
+            <div className="p-3.5 bg-blue-50 border border-blue-200 rounded-lg text-xs text-blue-950 leading-relaxed">
+              Die ursprüngliche System-Wallet von <strong>@RFOF-NETWORK</strong> ist fest aus den Secrets hinterlegt. Eine Neugenerierung ist dauerhaft deaktiviert.
             </div>
           ) : (
             <div className="space-y-3">
@@ -856,16 +1013,24 @@ export function SettingsView({
         </div>
       )}
 
-      {/* SECTION A2: Zweit-Account & Notfall-Wiederherstellung */}
+      {/* SECTION A2: Zweit- & Dritt-Account / Notfall-Wiederherstellung */}
       <section className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="space-y-1">
           <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
             <ShieldCheck className="w-4 h-4 text-blue-700" aria-hidden="true" />
-            <span>Zweit-Account &amp; Einmal-Code-Wiederherstellung</span>
+            <span>Zweit- &amp; Dritt-Account / Einmal-Code-Wiederherstellung</span>
           </div>
           <p className="text-xs text-slate-600 leading-relaxed max-w-2xl">
             {authUser.isRecoveryAccount
-              ? `Dieses Konto (${authUser.displayName}) ist der Wiederherstellungs-Zweit-Account für @${authUser.recoveryForUsername || 'dein Hauptkonto'}. Einmal-Codes erscheinen oben im Recovery-Postfach.`
+              ? `Dieses Konto (${authUser.displayName}) ist der Wiederherstellungs-Account für @${authUser.recoveryForUsername || 'dein Hauptkonto'}. Einmal-Codes erscheinen oben im Recovery-Postfach.`
+              : authUser.isRfofNetwork &&
+                authUser.recoveryDisplayName &&
+                !(authUser.secondaryAccounts || []).some((s) => s.userKey === 'satoramys')
+              ? `Aktiv verknüpft mit ${authUser.recoveryDisplayName}. Du kannst @Satoramys jetzt exklusiv hier in @RFOF-NETWORK als Dritt-Account erstellen — er wird automatisch in beiden Accounts gespeichert.`
+              : authUser.isRfofNetwork &&
+                authUser.secondaryAccounts &&
+                authUser.secondaryAccounts.length >= 2
+              ? `Aktiv verknüpft mit ${authUser.secondaryAccounts.map((s) => s.displayName).join(' & ')}. Einmal-Codes werden an beide Postfächer gesendet und zentral hier verwaltet.`
               : authUser.recoveryDisplayName
               ? `Aktiv verknüpft mit ${authUser.recoveryDisplayName}. Falls du dein Passwort vergisst, wird ein 8-stelliger Einmal-Code dorthin gesendet.`
               : authUser.reservedRecoveryUsername
@@ -882,8 +1047,12 @@ export function SettingsView({
           >
             <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
             <span>
-              {authUser.recoveryDisplayName
-                ? 'Zweit-Account ändern'
+              {authUser.isRfofNetwork &&
+              authUser.recoveryDisplayName &&
+              !(authUser.secondaryAccounts || []).some((s) => s.userKey === 'satoramys')
+                ? '@Satoramys als Dritt-Account anlegen'
+                : authUser.recoveryDisplayName
+                ? 'Zweit-Account verwalten'
                 : authUser.reservedRecoveryUsername
                 ? `@${authUser.reservedRecoveryUsername} anlegen`
                 : 'Zweit-Account einrichten'}

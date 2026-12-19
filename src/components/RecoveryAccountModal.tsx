@@ -34,6 +34,12 @@ export function RecoveryAccountModal({
   onClose,
 }: RecoveryAccountModalProps) {
   const reservedName = authUser.reservedRecoveryUsername;
+  const isAddingThirdAccount = Boolean(
+    authUser.isRfofNetwork &&
+      reservedName &&
+      authUser.recoveryAccountKey &&
+      !(authUser.secondaryAccounts || []).some((s) => s.userKey === 'satoramys')
+  );
   const [step, setStep] = useState<1 | 2>(1);
   const [mode, setMode] = useState<'create' | 'link'>('create');
   const [username, setUsername] = useState(reservedName || '');
@@ -109,9 +115,13 @@ export function RecoveryAccountModal({
             </div>
             <h2 id="recovery-modal-title" className="text-base font-semibold text-slate-900">
               {doneName
-                ? 'Zweit-Account aktiv verknüpft'
+                ? isAddingThirdAccount
+                  ? 'Dritt-Account aktiv gespeichert'
+                  : 'Zweit-Account aktiv verknüpft'
                 : reservedName
-                ? `Fest reservierten Zweit-Account @${reservedName} anlegen`
+                ? isAddingThirdAccount
+                  ? `Dritt-Account @${reservedName} in @RFOF-NETWORK anlegen`
+                  : `Fest reservierten Zweit-Account @${reservedName} anlegen`
                 : 'Zweit-Account für Notfall-Anmeldung einrichten'}
             </h2>
           </div>
@@ -185,8 +195,16 @@ export function RecoveryAccountModal({
 
               {reservedName && (
                 <div className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-xs text-blue-900 leading-relaxed">
-                  Für <strong className="font-semibold">{authUser.displayName}</strong> ist der Zweit-Account{' '}
-                  <strong className="font-mono font-semibold">@{reservedName}</strong> fest reserviert. Niemand anderes kann diesen Namen registrieren — lege ihn jetzt mit deinem persönlichen Passwort an.
+                  {isAddingThirdAccount ? (
+                    <>
+                      <strong className="font-mono font-semibold">@{reservedName}</strong> kann ausschließlich hier im Haupt-Account <strong className="font-semibold">{authUser.displayName}</strong> erstellt werden. Er wird automatisch in <strong>@RFOF-NETWORK</strong> und <strong>{authUser.recoveryDisplayName || '@Satoramy'}</strong> gespeichert.
+                    </>
+                  ) : (
+                    <>
+                      Für <strong className="font-semibold">{authUser.displayName}</strong> ist der Zweit-Account{' '}
+                      <strong className="font-mono font-semibold">@{reservedName}</strong> fest reserviert. Niemand anderes kann diesen Namen registrieren — lege ihn jetzt mit deinem persönlichen Passwort an.
+                    </>
+                  )}
                 </div>
               )}
 

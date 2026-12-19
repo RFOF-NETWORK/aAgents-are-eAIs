@@ -950,6 +950,7 @@ export async function handleApiRequest(
     try {
       const body = (await request.json().catch(() => ({}))) as {
         target?: unknown;
+        targetUserKey?: unknown;
         newPassword?: unknown;
         otherAccountPassword?: unknown;
       };
@@ -961,6 +962,7 @@ export async function handleApiRequest(
         verified.user.userKey,
         {
           target,
+          targetUserKey: typeof body.targetUserKey === 'string' ? body.targetUserKey : undefined,
           newPassword: body.newPassword,
           otherAccountPassword:
             typeof body.otherAccountPassword === 'string' ? body.otherAccountPassword : undefined,

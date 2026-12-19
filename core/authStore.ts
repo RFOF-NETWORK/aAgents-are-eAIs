@@ -55,6 +55,11 @@ import {
 export const RFOF_NETWORK_USER_KEY = 'rfof-network';
 export const RFOF_RESERVED_RECOVERY_USERNAME = 'Satoramys';
 export const RFOF_RESERVED_RECOVERY_KEY = 'satoramys';
+export const RFOF_RESERVED_RECOVERY_KEYS = new Set<string>(['satoramys', 'satoramy']);
+
+export function isRfofReservedRecoveryKey(userKey?: string | null): boolean {
+  return Boolean(userKey && RFOF_RESERVED_RECOVERY_KEYS.has(userKey.trim().toLowerCase()));
+}
 
 interface EncryptedBlob {
   iv: string;
@@ -114,6 +119,13 @@ interface StoredAccount {
   isRecoveryAccount?: boolean;
   recoveryForUserKey?: string;
   recoveryForUsername?: string;
+  secondaryAccounts?: Array<{
+    userKey: string;
+    username: string;
+    displayName: string;
+    role: 'recovery' | 'third';
+    linkedAt: string;
+  }>;
   needsPasswordReset?: boolean;
 }
 
@@ -369,9 +381,145 @@ async function ensureDiskLoaded(): Promise<void> {
     if (parsed.userTokenMinIat && typeof parsed.userTokenMinIat === 'object') {
       memoryDb.userTokenMinIat = parsed.userTokenMinIat;
     }
+
+    // Auto-link RFOF-NETWORK, @Satoramy, and @Satoramys across the 3-account cluster
+    let migrated = syncRfofThreeAccountLinks();
+
+    // Auto-bind @RFOF-NETWORK's original wallet address & phrase from its Secrets WITHOUT reading/logging the phrase
+    const rfofAcc = memoryDb.users[RFOF_NETWORK_USER_KEY];
+    const secretWallet = findRfofSecretWallet();
+    if (rfofAcc && secretWallet) {
+      const targetAddr = secretWallet.walletAddress;
+      const addrMatches =
+        rfofAcc.walletAddress?.toLowerCase() === targetAddr.toLowerCase();
+      if (!addrMatches || !rfofAcc.walletPhraseHash || !rfofAcc.encryptedPhrase) {
+        const normalizedPhrase = normalizeWalletPhrase(secretWallet.rawPhrase);
+        if (normalizedPhrase.split(' ').filter(Boolean).length >= 6 && normalizedPhrase.length >= 20) {
+          rfofAcc.walletAddress = targetAddr;
+          rfofAcc.walletPhraseHash = await hashPassword(normalizedPhrase);
+          rfofAcc.encryptedPhrase = await encryptVaultPhrase(normalizedPhrase);
+          memoryDb.walletIndex[targetAddr.toLowerCase()] = RFOF_NETWORK_USER_KEY;
+          migrated = true;
+        }
+      } else if (memoryDb.walletIndex[targetAddr.toLowerCase()] !== RFOF_NETWORK_USER_KEY) {
+        memoryDb.walletIndex[targetAddr.toLowerCase()] = RFOF_NETWORK_USER_KEY;
+        migrated = true;
+      }
+    }
+
+    if (migrated) {
+      void persistToDisk();
+    }
   } catch {
     // First boot without prior file is expected
   }
+}
+
+function findRfofSecretWallet(): { walletAddress: string; rawPhrase: string } | null {
+  const secrets = memoryDb.workspaces[RFOF_NETWORK_USER_KEY]?.settingsSecrets;
+  if (!Array.isArray(secrets)) return null;
+  for (const item of secrets) {
+    if (!item || typeof item.key !== 'string' || typeof item.value !== 'string') continue;
+    const keyTrim = item.key.trim();
+    if (!/^ct1pqc[a-f0-9]{20,64}$/i.test(keyTrim)) continue;
+    const normalized = normalizeWalletPhrase(item.value);
+    if (normalized.split(' ').filter(Boolean).length >= 6 && normalized.length >= 20) {
+      return { walletAddress: keyTrim.toLowerCase(), rawPhrase: item.value };
+    }
+  }
+  return null;
+}
+
+function syncRfofThreeAccountLinks(nowIso = new Date().toISOString()): boolean {
+  const rfofAcc = memoryDb.users[RFOF_NETWORK_USER_KEY];
+  const satoShort = memoryDb.users['satoramy'];
+  const satoLong = memoryDb.users['satoramys'];
+
+  const ordered: StoredAccount[] = [];
+  if (satoShort) ordered.push(satoShort);
+  if (satoLong) ordered.push(satoLong);
+  if (ordered.length === 0) return false;
+
+  // Keep existing primary recovery account if already assigned among the two
+  let primaryRec = ordered[0];
+  if (rfofAcc?.recoveryAccountKey) {
+    const matched = ordered.find((acc) => acc.userKey === rfofAcc.recoveryAccountKey);
+    if (matched) primaryRec = matched;
+  }
+
+  const sameList = (
+    a: StoredAccount['secondaryAccounts'],
+    b: NonNullable<StoredAccount['secondaryAccounts']>
+  ): boolean => {
+    if (!Array.isArray(a) || a.length !== b.length) return false;
+    return a.every(
+      (x, idx) =>
+        x.userKey === b[idx].userKey &&
+        x.username === b[idx].username &&
+        x.displayName === b[idx].displayName &&
+        x.role === b[idx].role
+    );
+  };
+
+  let changed = false;
+
+  for (const rec of ordered) {
+    if (
+      !rec.isRecoveryAccount ||
+      rec.recoveryForUserKey !== RFOF_NETWORK_USER_KEY ||
+      rec.recoveryForUsername !== 'RFOF-NETWORK' ||
+      !rec.recoverySetupCompleted ||
+      rec.recoveryAccountKey !== undefined
+    ) {
+      rec.isRecoveryAccount = true;
+      rec.recoveryForUserKey = RFOF_NETWORK_USER_KEY;
+      rec.recoveryForUsername = 'RFOF-NETWORK';
+      rec.recoverySetupCompleted = true;
+      rec.recoveryAccountKey = undefined;
+      rec.recoveryUsername = undefined;
+      rec.recoveryDisplayName = undefined;
+      changed = true;
+    }
+
+    const siblings = ordered
+      .filter((other) => other.userKey !== rec.userKey)
+      .map((other) => ({
+        userKey: other.userKey,
+        username: other.username,
+        displayName: other.displayName,
+        role: (other.userKey === primaryRec.userKey ? 'recovery' : 'third') as 'recovery' | 'third',
+        linkedAt:
+          rec.secondaryAccounts?.find((s) => s.userKey === other.userKey)?.linkedAt || nowIso,
+      }));
+    if (!sameList(rec.secondaryAccounts, siblings)) {
+      rec.secondaryAccounts = siblings;
+      changed = true;
+    }
+  }
+
+  if (rfofAcc) {
+    if (rfofAcc.recoveryAccountKey !== primaryRec.userKey || !rfofAcc.recoverySetupCompleted) {
+      rfofAcc.recoveryAccountKey = primaryRec.userKey;
+      rfofAcc.recoveryUsername = primaryRec.username;
+      rfofAcc.recoveryDisplayName = primaryRec.displayName;
+      rfofAcc.recoverySetupCompleted = true;
+      changed = true;
+    }
+    const rfofSecondaries = ordered.map((acc) => ({
+      userKey: acc.userKey,
+      username: acc.username,
+      displayName: acc.displayName,
+      role: (acc.userKey === primaryRec.userKey ? 'recovery' : 'third') as 'recovery' | 'third',
+      linkedAt:
+        rfofAcc.secondaryAccounts?.find((s) => s.userKey === acc.userKey)?.linkedAt || nowIso,
+    }));
+    if (!sameList(rfofAcc.secondaryAccounts, rfofSecondaries)) {
+      rfofAcc.secondaryAccounts = rfofSecondaries;
+      changed = true;
+    }
+  }
+
+  return changed;
 }
 
 async function persistToDisk(): Promise<void> {
@@ -470,11 +618,14 @@ export function normalizeUsernameInput(raw: string): {
   }
   const userKey = cleaned.toLowerCase();
   const isRfofNetwork = userKey === RFOF_NETWORK_USER_KEY;
-  const isReservedSatoramys = userKey === RFOF_RESERVED_RECOVERY_KEY;
+  const isReservedSatoramys = userKey === 'satoramys';
+  const isReservedSatoramy = userKey === 'satoramy';
   const canonicalUsername = isRfofNetwork
     ? 'RFOF-NETWORK'
     : isReservedSatoramys
-    ? RFOF_RESERVED_RECOVERY_USERNAME
+    ? 'Satoramys'
+    : isReservedSatoramy
+    ? 'Satoramy'
     : cleaned;
   return {
     valid: true,
@@ -567,7 +718,7 @@ export async function issueAuthBearerToken(
   options?: { scope?: string; clientId?: string; ttlSeconds?: number },
   runtimeEnv?: Record<string, unknown>
 ): Promise<{ token: string; expiresAt: string; jti: string }> {
-  const ttl = options?.ttlSeconds ?? 60 * 60 * 24 * 7; // 7 days
+  const ttl = options?.ttlSeconds ?? 60 * 60 * 24 * 365; // 365 days (logout only on explicit button or recovery revocation)
   const nowMs = Date.now();
   const expMs = nowMs + ttl * 1000;
   const jti = crypto.randomUUID();
@@ -885,6 +1036,15 @@ function toPublicUser(account: StoredAccount): AuthUser {
   const hasWallet = Boolean(account.walletAddress && account.walletPhraseHash);
   const entityType: AgentEntityType =
     account.isRfofNetwork || account.role === 'owner' ? 'admin-agent' : 'user-agent';
+  const isReservedRecovery = isRfofReservedRecoveryKey(account.userKey);
+  const isRecovery = Boolean(account.isRecoveryAccount || isReservedRecovery);
+  const effectiveForKey = isReservedRecovery
+    ? RFOF_NETWORK_USER_KEY
+    : account.recoveryForUserKey;
+  const effectiveForUsername = isReservedRecovery
+    ? 'RFOF-NETWORK'
+    : account.recoveryForUsername;
+
   return {
     userKey: account.userKey,
     username: account.username,
@@ -902,16 +1062,19 @@ function toPublicUser(account: StoredAccount): AuthUser {
       entityType
     ),
     createdAt: account.createdAt,
-    recoveryAccountKey: account.recoveryAccountKey,
-    recoveryUsername: account.recoveryUsername,
-    recoveryDisplayName: account.recoveryDisplayName,
-    recoverySetupCompleted: Boolean(account.recoveryAccountKey || account.recoverySetupCompleted),
+    recoveryAccountKey: isRecovery ? undefined : account.recoveryAccountKey,
+    recoveryUsername: isRecovery ? undefined : account.recoveryUsername,
+    recoveryDisplayName: isRecovery ? undefined : account.recoveryDisplayName,
+    recoverySetupCompleted: isRecovery
+      ? true
+      : Boolean(account.recoveryAccountKey || account.recoverySetupCompleted),
     reservedRecoveryUsername: account.isRfofNetwork
       ? RFOF_RESERVED_RECOVERY_USERNAME
       : undefined,
-    isRecoveryAccount: Boolean(account.isRecoveryAccount),
-    recoveryForUserKey: account.recoveryForUserKey,
-    recoveryForUsername: account.recoveryForUsername,
+    isRecoveryAccount: isRecovery,
+    recoveryForUserKey: effectiveForKey,
+    recoveryForUsername: effectiveForUsername,
+    secondaryAccounts: account.secondaryAccounts,
     needsPasswordReset: Boolean(account.needsPasswordReset),
   };
 }
@@ -1461,7 +1624,15 @@ export async function registerUserAccount(
     });
   }
 
-  const isDirectSatoramysAdminClaim = norm.userKey === RFOF_RESERVED_RECOVERY_KEY;
+  if (isRfofReservedRecoveryKey(norm.userKey)) {
+    throw Object.assign(
+      new Error(
+        `@${RFOF_RESERVED_RECOVERY_USERNAME} / @Satoramy kann ausschließlich direkt innerhalb des Haupt-Accounts @RFOF-NETWORK erstellt werden.`
+      ),
+      { statusCode: 403 }
+    );
+  }
+  const isDirectSatoramysAdminClaim = false;
   const existingRfof = isDirectSatoramysAdminClaim
     ? await resolveAccountByKey(RFOF_NETWORK_USER_KEY, runtimeEnv)
     : undefined;
@@ -1542,27 +1713,18 @@ export async function registerUserAccount(
     );
   }
 
-  // Admin exception: if @Satoramys is created directly, immediately link it into @RFOF-NETWORK
-  if (isDirectSatoramysAdminClaim && existingRfof) {
-    existingRfof.recoveryAccountKey = account.userKey;
-    existingRfof.recoveryUsername = account.username;
-    existingRfof.recoveryDisplayName = account.displayName;
-    existingRfof.recoverySetupCompleted = true;
-    await persistAccount(existingRfof, runtimeEnv);
-  }
+  await persistAccount(account, runtimeEnv);
 
-  // If @RFOF-NETWORK is registered after @Satoramys already exists, auto-link them
-  if (norm.isRfofNetwork) {
-    const existingSatoramys = await resolveAccountByKey(RFOF_RESERVED_RECOVERY_KEY, runtimeEnv);
-    if (existingSatoramys) {
-      account.recoveryAccountKey = existingSatoramys.userKey;
-      account.recoveryUsername = existingSatoramys.username;
-      account.recoveryDisplayName = existingSatoramys.displayName;
-      account.recoverySetupCompleted = true;
+  // Sync the entire @RFOF-NETWORK / @Satoramy / @Satoramys 3-account cluster whenever any member joins
+  if (isDirectSatoramysAdminClaim || norm.isRfofNetwork) {
+    syncRfofThreeAccountLinks(now);
+    for (const k of [RFOF_NETWORK_USER_KEY, 'satoramy', 'satoramys']) {
+      if (memoryDb.users[k]) {
+        await persistAccount(memoryDb.users[k], runtimeEnv);
+      }
     }
   }
 
-  await persistAccount(account, runtimeEnv);
   await redisSetJson(
     `codetrace:workspace:${norm.userKey}`,
     memoryDb.workspaces[norm.userKey],
@@ -1696,6 +1858,13 @@ export async function registerWalletAccount(
   }
 
   const walletLookup = walletAddress.toLowerCase();
+  const reservedRfofWallet = findRfofSecretWallet();
+  if (reservedRfofWallet && reservedRfofWallet.walletAddress.toLowerCase() === walletLookup) {
+    throw Object.assign(
+      new Error('Diese Wallet-Adresse ist fest für @RFOF-NETWORK reserviert.'),
+      { statusCode: 409 }
+    );
+  }
   const existingKey =
     memoryDb.walletIndex[walletLookup] ||
     (await redisGetJson<string>(`codetrace:wallet:${walletLookup}`, runtimeEnv));
@@ -1785,6 +1954,17 @@ export async function loginWalletAccount(
         break;
       }
     }
+    // Also support phrase-only login for @RFOF-NETWORK's fixed imported original wallet
+    if (!candidateAddress) {
+      const rfofAcc = await resolveAccountByKey(RFOF_NETWORK_USER_KEY, runtimeEnv);
+      if (
+        rfofAcc?.walletAddress &&
+        rfofAcc.walletPhraseHash &&
+        (await verifyPassword(normalizedPhrase, rfofAcc.walletPhraseHash))
+      ) {
+        candidateAddress = rfofAcc.walletAddress;
+      }
+    }
   }
 
   if (!candidateAddress) {
@@ -1846,9 +2026,9 @@ export async function linkAccountIdentity(
     if (!norm.valid) {
       throw Object.assign(new Error(norm.error || 'Ungültiger Nutzername.'), { statusCode: 400 });
     }
-    if (norm.userKey === RFOF_RESERVED_RECOVERY_KEY && account.userKey !== RFOF_RESERVED_RECOVERY_KEY) {
+    if (isRfofReservedRecoveryKey(norm.userKey) && !isRfofReservedRecoveryKey(account.userKey)) {
       throw Object.assign(
-        new Error(`@${RFOF_RESERVED_RECOVERY_USERNAME} ist fest für @RFOF-NETWORK reserviert.`),
+        new Error(`@${RFOF_RESERVED_RECOVERY_USERNAME} / @Satoramy ist fest für @RFOF-NETWORK reserviert.`),
         { statusCode: 403 }
       );
     }
@@ -1945,6 +2125,17 @@ export async function linkAccountIdentity(
       runtimeEnv
     );
   } else {
+    if (
+      account.isRfofNetwork &&
+      ((account.walletAddress && account.walletPhraseHash) || findRfofSecretWallet())
+    ) {
+      throw Object.assign(
+        new Error(
+          'Die ursprüngliche System-Wallet von @RFOF-NETWORK ist fest hinterlegt. Es kann keine neue Wallet generiert oder überschrieben werden.'
+        ),
+        { statusCode: 403 }
+      );
+    }
     let phrase = params.phrase ? normalizeWalletPhrase(params.phrase) : '';
     if (params.generateSystemWallet || !phrase) {
       phrase = generateRecoveryPhrase(12);
@@ -2048,24 +2239,65 @@ export async function getAccountVault(
   const entityType: AgentEntityType =
     account.isRfofNetwork || account.role === 'owner' ? 'admin-agent' : 'user-agent';
 
+  const isRecovery = Boolean(account.isRecoveryAccount || isRfofReservedRecoveryKey(account.userKey));
   let partnerAccount: AccountVaultInfo['partnerAccount'];
-  const partnerKey = account.isRecoveryAccount
-    ? account.recoveryForUserKey
+  const partnerKey = isRecovery
+    ? (isRfofReservedRecoveryKey(account.userKey) ? RFOF_NETWORK_USER_KEY : account.recoveryForUserKey)
     : account.recoveryAccountKey;
   if (partnerKey) {
     const partner = await resolveAccountByKey(partnerKey, runtimeEnv);
     if (partner) {
-      const partnerPassword = await decryptVaultPhrase(partner.encryptedPassword, runtimeEnv);
-      const partnerPasswordHistory = await decryptPasswordHistoryList(partner, runtimeEnv);
-      partnerAccount = {
-        userKey: partner.userKey,
-        username: partner.username,
-        displayName: partner.displayName,
-        role: account.isRecoveryAccount ? 'primary' : 'recovery',
-        hasPassword: Boolean(partner.passwordHash),
-        password: partnerPassword,
-        passwordHistory: partnerPasswordHistory,
-      };
+      // Recovery accounts never reveal or manage the primary account's password or history.
+      // All settings & password management are centralized inside the primary account.
+      if (isRecovery) {
+        partnerAccount = {
+          userKey: partner.userKey,
+          username: partner.username,
+          displayName: partner.displayName,
+          role: 'primary',
+          hasPassword: Boolean(partner.passwordHash),
+        };
+      } else {
+        const partnerPassword = await decryptVaultPhrase(partner.encryptedPassword, runtimeEnv);
+        const partnerPasswordHistory = await decryptPasswordHistoryList(partner, runtimeEnv);
+        partnerAccount = {
+          userKey: partner.userKey,
+          username: partner.username,
+          displayName: partner.displayName,
+          role: 'recovery',
+          hasPassword: Boolean(partner.passwordHash),
+          password: partnerPassword,
+          passwordHistory: partnerPasswordHistory,
+        };
+      }
+    }
+  }
+
+  const additionalAccounts: NonNullable<AccountVaultInfo['additionalAccounts']> = [];
+  for (const ref of account.secondaryAccounts || []) {
+    if (partnerAccount && ref.userKey === partnerAccount.userKey) continue;
+    const subAcc = await resolveAccountByKey(ref.userKey, runtimeEnv);
+    if (!subAcc) continue;
+    if (isRecovery) {
+      additionalAccounts.push({
+        userKey: subAcc.userKey,
+        username: subAcc.username,
+        displayName: subAcc.displayName,
+        role: ref.role,
+        hasPassword: Boolean(subAcc.passwordHash),
+      });
+    } else {
+      const subPassword = await decryptVaultPhrase(subAcc.encryptedPassword, runtimeEnv);
+      const subPasswordHistory = await decryptPasswordHistoryList(subAcc, runtimeEnv);
+      additionalAccounts.push({
+        userKey: subAcc.userKey,
+        username: subAcc.username,
+        displayName: subAcc.displayName,
+        role: ref.role,
+        hasPassword: Boolean(subAcc.passwordHash),
+        password: subPassword,
+        passwordHistory: subPasswordHistory,
+      });
     }
   }
 
@@ -2074,10 +2306,13 @@ export async function getAccountVault(
     username: account.username,
     displayName: account.displayName,
     hasPassword: Boolean(account.passwordHash),
-    ownPassword,
-    ownPasswordHistory,
+    ownPassword: isRecovery ? undefined : ownPassword,
+    ownPasswordHistory: isRecovery ? undefined : ownPasswordHistory,
     hasWallet: Boolean(account.walletAddress && account.walletPhraseHash),
     walletAddress: account.walletAddress,
+    walletLocked: Boolean(
+      account.isRfofNetwork && ((account.walletAddress && account.walletPhraseHash) || findRfofSecretWallet())
+    ),
     recoveryPhrase,
     pqcStrategy: account.pqcStrategy || 'hybrid-ml-dsa-87',
     authMethod: getAccountAuthMethod(account),
@@ -2086,15 +2321,18 @@ export async function getAccountVault(
       account.walletAddress,
       entityType
     ),
-    recoveryUsername: account.recoveryUsername,
-    recoveryDisplayName: account.recoveryDisplayName,
+    recoveryUsername: isRecovery ? undefined : account.recoveryUsername,
+    recoveryDisplayName: isRecovery ? undefined : account.recoveryDisplayName,
     reservedRecoveryUsername: account.isRfofNetwork
       ? RFOF_RESERVED_RECOVERY_USERNAME
       : undefined,
-    isRecoveryAccount: Boolean(account.isRecoveryAccount),
-    recoveryForUsername: account.recoveryForUsername,
-    requiresOtherAccountPassword: Boolean(partnerAccount),
+    isRecoveryAccount: isRecovery,
+    recoveryForUsername: isRfofReservedRecoveryKey(account.userKey)
+      ? 'RFOF-NETWORK'
+      : account.recoveryForUsername,
+    requiresOtherAccountPassword: Boolean(partnerAccount) && !isRecovery,
     partnerAccount,
+    additionalAccounts: additionalAccounts.length > 0 ? additionalAccounts : undefined,
   };
 }
 
@@ -2169,18 +2407,18 @@ export async function setupRecoveryAccount(
       { statusCode: 400 }
     );
   }
-  if (primary.isRfofNetwork && norm.userKey !== RFOF_RESERVED_RECOVERY_KEY) {
+  if (primary.isRfofNetwork && !isRfofReservedRecoveryKey(norm.userKey)) {
     throw Object.assign(
       new Error(
-        `Für @RFOF-NETWORK ist der Zweit-Account fest auf @${RFOF_RESERVED_RECOVERY_USERNAME} festgelegt.`
+        `Für @RFOF-NETWORK ist der Zweit-Account fest auf @${RFOF_RESERVED_RECOVERY_USERNAME} / @Satoramy festgelegt.`
       ),
       { statusCode: 400 }
     );
   }
-  if (!primary.isRfofNetwork && norm.userKey === RFOF_RESERVED_RECOVERY_KEY) {
+  if (!primary.isRfofNetwork && isRfofReservedRecoveryKey(norm.userKey)) {
     throw Object.assign(
       new Error(
-        `@${RFOF_RESERVED_RECOVERY_USERNAME} ist fest für @RFOF-NETWORK reserviert.`
+        `@${RFOF_RESERVED_RECOVERY_USERNAME} / @Satoramy ist fest für @RFOF-NETWORK reserviert.`
       ),
       { statusCode: 403 }
     );
@@ -2299,11 +2537,20 @@ export async function setupRecoveryAccount(
     await persistAccount(secondary, runtimeEnv);
   }
 
-  primary.recoveryAccountKey = secondary.userKey;
-  primary.recoveryUsername = secondary.username;
-  primary.recoveryDisplayName = secondary.displayName;
-  primary.recoverySetupCompleted = true;
-  await persistAccount(primary, runtimeEnv);
+  if (primary.isRfofNetwork) {
+    syncRfofThreeAccountLinks(new Date().toISOString());
+    for (const k of [RFOF_NETWORK_USER_KEY, 'satoramy', 'satoramys']) {
+      if (memoryDb.users[k]) {
+        await persistAccount(memoryDb.users[k], runtimeEnv);
+      }
+    }
+  } else {
+    primary.recoveryAccountKey = secondary.userKey;
+    primary.recoveryUsername = secondary.username;
+    primary.recoveryDisplayName = secondary.displayName;
+    primary.recoverySetupCompleted = true;
+    await persistAccount(primary, runtimeEnv);
+  }
 
   await appendBlockchainBlock(
     {
@@ -2392,19 +2639,27 @@ export async function requestPasswordRecoveryCode(
   ];
 
   const encryptedCode = await encryptVaultPhrase(code, runtimeEnv);
-  const prevInbox = memoryDb.recoveryInbox[secondary.userKey] || [];
-  memoryDb.recoveryInbox[secondary.userKey] = [
-    {
-      id: messageId,
-      fromUserKey: primary.userKey,
-      fromDisplayName: primary.displayName,
-      encryptedCode,
-      createdAt,
-      expiresAt,
-      used: false,
-    },
-    ...prevInbox.slice(0, 9),
-  ];
+  const recipientKeys = Array.from(
+    new Set([
+      secondary.userKey,
+      ...(primary.secondaryAccounts || []).map((s) => s.userKey),
+    ])
+  );
+  for (const rKey of recipientKeys) {
+    const prevInbox = memoryDb.recoveryInbox[rKey] || [];
+    memoryDb.recoveryInbox[rKey] = [
+      {
+        id: messageId,
+        fromUserKey: primary.userKey,
+        fromDisplayName: primary.displayName,
+        encryptedCode,
+        createdAt,
+        expiresAt,
+        used: false,
+      },
+      ...prevInbox.slice(0, 9),
+    ];
+  }
 
   await persistToDisk();
   await redisSetJson(
@@ -2412,11 +2667,13 @@ export async function requestPasswordRecoveryCode(
     memoryDb.recoveryCodes[primary.userKey],
     runtimeEnv
   );
-  await redisSetJson(
-    `codetrace:recovery:inbox:${secondary.userKey}`,
-    memoryDb.recoveryInbox[secondary.userKey],
-    runtimeEnv
-  );
+  for (const rKey of recipientKeys) {
+    await redisSetJson(
+      `codetrace:recovery:inbox:${rKey}`,
+      memoryDb.recoveryInbox[rKey],
+      runtimeEnv
+    );
+  }
 
   return { ok: true, message: genericMsg, expiresInMinutes: 15, delivered: true };
 }
@@ -2546,27 +2803,35 @@ export async function verifyPasswordRecoveryCode(
   active.usedAt = nowIso;
 
   const secondaryKey = active.targetRecoveryKey || primary.recoveryAccountKey;
+  const recipientKeys = Array.from(
+    new Set(
+      [
+        secondaryKey,
+        ...(primary.secondaryAccounts || []).map((s) => s.userKey),
+      ].filter((k): k is string => Boolean(k))
+    )
+  );
   let archivedOtpBlob: EncryptedBlob | undefined;
-  if (secondaryKey) {
-    const inbox = memoryDb.recoveryInbox[secondaryKey] || [];
+  for (const rKey of recipientKeys) {
+    const inbox = memoryDb.recoveryInbox[rKey] || [];
     const matchedMsg = inbox.find((m) => m.id === active.id);
-    if (matchedMsg?.encryptedCode) {
+    if (!archivedOtpBlob && matchedMsg?.encryptedCode) {
       archivedOtpBlob = matchedMsg.encryptedCode;
     }
     // Wipe the plaintext-encrypted OTP from the inbox banner and mark as used
-    memoryDb.recoveryInbox[secondaryKey] = inbox.map((m) =>
+    memoryDb.recoveryInbox[rKey] = inbox.map((m) =>
       m.id === active.id
         ? { ...m, used: true, usedAt: nowIso, encryptedCode: undefined }
         : m
     );
-    // Immediately revoke all active sessions of the secondary recovery account across all tabs/devices
-    memoryDb.userTokenMinIat[secondaryKey] = nowMs + 1;
+    // Immediately revoke all active sessions of the recovery account(s) across all tabs/devices
+    memoryDb.userTokenMinIat[rKey] = nowMs + 1;
     await redisSetJson(
-      `codetrace:recovery:inbox:${secondaryKey}`,
-      memoryDb.recoveryInbox[secondaryKey],
+      `codetrace:recovery:inbox:${rKey}`,
+      memoryDb.recoveryInbox[rKey],
       runtimeEnv
     );
-    await redisSetJson(`codetrace:miniat:${secondaryKey}`, nowMs + 1, runtimeEnv);
+    await redisSetJson(`codetrace:miniat:${rKey}`, nowMs + 1, runtimeEnv);
   }
 
   // Always archive the used Einmalcode in primary's immutable password history (marked retired & einmalcode)
@@ -2633,6 +2898,7 @@ export async function updateAccountPassword(
   userKey: string,
   params: {
     target?: 'self' | 'partner';
+    targetUserKey?: string;
     newPassword: string;
     otherAccountPassword?: string;
   },
@@ -2643,6 +2909,18 @@ export async function updateAccountPassword(
   if (!account) {
     throw Object.assign(new Error('Konto nicht gefunden.'), { statusCode: 404 });
   }
+  if (account.isRecoveryAccount || isRfofReservedRecoveryKey(account.userKey)) {
+    throw Object.assign(
+      new Error(
+        `Alle Einstellungen und Passwort-Änderungen dieses Zweit-Accounts werden zentral im Haupt-Account (@${
+          isRfofReservedRecoveryKey(account.userKey)
+            ? 'RFOF-NETWORK'
+            : account.recoveryForUsername || 'Haupt-Account'
+        }) verwaltet.`
+      ),
+      { statusCode: 403 }
+    );
+  }
   const { newPassword, otherAccountPassword } = params;
   const targetMode: 'self' | 'partner' = params.target === 'partner' ? 'partner' : 'self';
 
@@ -2652,13 +2930,28 @@ export async function updateAccountPassword(
     });
   }
 
-  const partnerKey = account.isRecoveryAccount
+  let partnerKey = account.isRecoveryAccount
     ? account.recoveryForUserKey
     : account.recoveryAccountKey;
+  if (targetMode === 'partner' && params.targetUserKey) {
+    const allowedPartnerKeys = new Set<string>(
+      [
+        account.recoveryAccountKey,
+        ...(account.secondaryAccounts || []).map((s) => s.userKey),
+      ].filter((k): k is string => Boolean(k))
+    );
+    if (!allowedPartnerKeys.has(params.targetUserKey)) {
+      throw Object.assign(
+        new Error('Dieses Zielkonto ist nicht mit deinem Haupt-Account verknüpft.'),
+        { statusCode: 403 }
+      );
+    }
+    partnerKey = params.targetUserKey;
+  }
   const partner = partnerKey ? await resolveAccountByKey(partnerKey, runtimeEnv) : undefined;
 
   if (targetMode === 'partner' && !partner) {
-    throw Object.assign(new Error('Kein verknüpfter Zweit-/Haupt-Account vorhanden.'), {
+    throw Object.assign(new Error('Kein verknüpfter Zweit-/Dritt-Account vorhanden.'), {
       statusCode: 400,
     });
   }

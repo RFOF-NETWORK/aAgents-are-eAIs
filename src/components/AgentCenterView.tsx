@@ -768,7 +768,7 @@ export function AgentCenterView({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                {!authUser.hasWallet && (
+                {!authUser.hasWallet && !authUser.isRfofNetwork && (
                   <button
                     type="button"
                     disabled={isLinking}
@@ -780,7 +780,7 @@ export function AgentCenterView({
                   </button>
                 )}
 
-                {!authUser.hasWallet && (
+                {!authUser.hasWallet && !authUser.isRfofNetwork && (
                   <button
                     type="button"
                     onClick={() => setLinkModePanel((p) => (p === 'wallet' ? 'none' : 'wallet'))}
