@@ -21,19 +21,48 @@ export interface IssuedSession {
 // In-memory fallback map for single-instance Serverfull / local dev
 const localSessions = new Map<string, ApiSessionData>();
 
-// Ephemeral fallback secret for local dev only if SESSION_SECRET is unset
-let fallbackSecretHex: string | null = null;
+import fs from 'node:fs';
+import path from 'node:path';
+
+// Persistent fallback secret stored on disk so server reloads/restarts never invalidate active sessions
+let persistentSecretHex: string | null = null;
 
 export function getSessionSecret(runtimeEnv?: Record<string, unknown>): string {
   const configured = getEnv('SESSION_SECRET', runtimeEnv);
   if (configured && configured.length >= 16) return configured;
 
-  if (!fallbackSecretHex) {
+  if (persistentSecretHex) return persistentSecretHex;
+
+  if (typeof process !== 'undefined' && process.versions?.node) {
+    try {
+      const secretFilePath = path.resolve(process.cwd(), '.codetrace-data', 'session_secret.key');
+      if (fs.existsSync(secretFilePath)) {
+        const fileContent = fs.readFileSync(secretFilePath, 'utf8').trim();
+        if (fileContent.length >= 32) {
+          persistentSecretHex = fileContent;
+          return persistentSecretHex;
+        }
+      }
+      const bytes = new Uint8Array(32);
+      crypto.getRandomValues(bytes);
+      persistentSecretHex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+      const dir = path.dirname(secretFilePath);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      fs.writeFileSync(secretFilePath, persistentSecretHex, 'utf8');
+      return persistentSecretHex;
+    } catch {
+      // Fall through to in-memory generation if filesystem is read-only
+    }
+  }
+
+  if (!persistentSecretHex) {
     const bytes = new Uint8Array(32);
     crypto.getRandomValues(bytes);
-    fallbackSecretHex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    persistentSecretHex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
   }
-  return fallbackSecretHex;
+  return persistentSecretHex;
 }
 
 export function toBase64Url(bytes: Uint8Array): string {

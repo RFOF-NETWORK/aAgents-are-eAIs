@@ -364,10 +364,10 @@ async function ensureDiskLoaded(): Promise<void> {
       memoryDb.storeAgents = parsed.storeAgents;
     }
     if (Array.isArray(parsed.blockchain)) {
-      memoryDb.blockchain = parsed.blockchain.slice(-500);
+      memoryDb.blockchain = parsed.blockchain;
     }
     if (Array.isArray(parsed.testnetBlockchain)) {
-      memoryDb.testnetBlockchain = parsed.testnetBlockchain.slice(-500);
+      memoryDb.testnetBlockchain = parsed.testnetBlockchain;
     }
     if (Array.isArray(parsed.revokedTokens)) {
       memoryDb.revokedTokens = parsed.revokedTokens.slice(-500);
@@ -1440,7 +1440,7 @@ export async function appendBlockchainBlock(
     payload: params.payload,
     summary: params.summary,
   });
-  const next = [...current, block].slice(-1200);
+  const next = [...current, block];
   setNetworkChainArray(network, next);
   await persistToDisk();
   await redisSetJson(getNetworkRedisKey(network), next, runtimeEnv);
@@ -1534,11 +1534,13 @@ async function buildSingleNetworkOverview(
   }));
   const [check, analytics] = [await verifyBlockchainLedger(raw), computeChainWalletAnalytics(raw)];
   const meta = CHAIN_NETWORKS[network];
+  const lastRawBlock = raw[raw.length - 1];
+  const trueBlockHeight = lastRawBlock ? Math.max(lastRawBlock.index + 1, raw.length) : raw.length;
   return {
     network,
     chainId: meta.chainId,
     label: meta.label,
-    blockHeight: raw.length,
+    blockHeight: trueBlockHeight,
     verified: check.verified,
     autonomousBlocksCount: analytics.autonomousBlocksCount,
     intervalSeconds: meta.blockIntervalSeconds,
@@ -1572,10 +1574,13 @@ export async function getChainLedgerStatus(
   ]);
   const netMeta = CHAIN_NETWORKS[network];
 
+  const lastEnrichedBlock = enrichedAll[enrichedAll.length - 1];
+  const trueHeight = lastEnrichedBlock ? Math.max(lastEnrichedBlock.index + 1, enrichedAll.length) : enrichedAll.length;
+
   return {
     network,
     chainId: netMeta.chainId,
-    blockHeight: enrichedAll.length,
+    blockHeight: trueHeight,
     verified: check.verified,
     brokenAtIndex: check.brokenAtIndex,
     foundationBlocks,

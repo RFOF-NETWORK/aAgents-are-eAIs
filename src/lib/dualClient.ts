@@ -70,14 +70,30 @@ export function sanitizeBaseUrl(raw: string): string | null {
   }
 }
 
+export const CLOUD_BACKEND_ORIGIN =
+  'https://ais-pre-xp3szmlbb7z46ezg5244mi-85045787027.europe-west2.run.app';
+
+export function isStaticDeploymentHost(): boolean {
+  if (typeof window === 'undefined') return false;
+  const hostname = window.location.hostname.toLowerCase();
+  return (
+    hostname.endsWith('github.io') ||
+    hostname.endsWith('pages.dev') ||
+    hostname.endsWith('web.app') ||
+    hostname.endsWith('firebaseapp.com') ||
+    window.location.protocol === 'file:'
+  );
+}
+
 export function resolveCandidateBases(config: DualBackendConfig): Array<{
   label: 'serverfull' | 'serverless';
   baseUrl: string;
 }> {
   const cleanServerless = sanitizeBaseUrl(config.serverlessUrl) || '';
   let envRemoteBase = '';
-  if (typeof import.meta !== 'undefined' && (import.meta as { env?: Record<string, string> }).env?.VITE_BACKEND_API_URL) {
-    envRemoteBase = sanitizeBaseUrl((import.meta as { env?: Record<string, string> }).env!.VITE_BACKEND_API_URL) || '';
+
+  if (typeof import.meta !== 'undefined' && import.meta.env && typeof import.meta.env.VITE_BACKEND_API_URL === 'string') {
+    envRemoteBase = sanitizeBaseUrl(import.meta.env.VITE_BACKEND_API_URL) || '';
   }
   if (!envRemoteBase && typeof window !== 'undefined') {
     const paramApi = new URLSearchParams(window.location.search).get('api');
@@ -85,6 +101,23 @@ export function resolveCandidateBases(config: DualBackendConfig): Array<{
       envRemoteBase = sanitizeBaseUrl(paramApi) || '';
     }
   }
+  if (!envRemoteBase && typeof window !== 'undefined') {
+    try {
+      const stored = window.localStorage.getItem('codetrace_backend_api_url');
+      if (stored) {
+        envRemoteBase = sanitizeBaseUrl(stored) || '';
+      }
+    } catch {
+      // Ignore localStorage read errors
+    }
+  }
+
+  // If running on a static host (such as GitHub Pages) and no custom backend URL is given,
+  // automatically route dynamic API calls to the live Cloud Backend!
+  if (!envRemoteBase && isStaticDeploymentHost()) {
+    envRemoteBase = CLOUD_BACKEND_ORIGIN;
+  }
+
   const serverfullEntry = { label: 'serverfull' as const, baseUrl: envRemoteBase };
   const serverlessEntry = cleanServerless
     ? { label: 'serverless' as const, baseUrl: cleanServerless }
@@ -92,13 +125,25 @@ export function resolveCandidateBases(config: DualBackendConfig): Array<{
     ? { label: 'serverless' as const, baseUrl: `${envRemoteBase}/serverless` }
     : null;
 
+  const list: Array<{ label: 'serverfull' | 'serverless'; baseUrl: string }> = [];
+
   if (config.preference === 'serverless') {
-    return serverlessEntry ? [serverlessEntry, serverfullEntry] : [serverfullEntry];
+    if (serverlessEntry) list.push(serverlessEntry);
+    list.push(serverfullEntry);
+  } else {
+    list.push(serverfullEntry);
+    if (serverlessEntry && serverlessEntry.baseUrl !== serverfullEntry.baseUrl) {
+      list.push(serverlessEntry);
+    }
   }
-  if (config.preference === 'serverfull' || config.preference === 'auto') {
-    return serverlessEntry ? [serverfullEntry, serverlessEntry] : [serverfullEntry];
+
+  // If on static hosting and not already targeting CLOUD_BACKEND_ORIGIN, ensure CLOUD_BACKEND_ORIGIN is added as failover
+  if (isStaticDeploymentHost() && envRemoteBase !== CLOUD_BACKEND_ORIGIN) {
+    list.push({ label: 'serverfull', baseUrl: CLOUD_BACKEND_ORIGIN });
+    list.push({ label: 'serverless', baseUrl: `${CLOUD_BACKEND_ORIGIN}/serverless` });
   }
-  return [];
+
+  return list;
 }
 
 function buildAuthHeaders(config: DualBackendConfig, json = true): Record<string, string> {
@@ -127,8 +172,16 @@ export async function fetchWithDualFailover(
     const targetUrl = `${candidate.baseUrl}${path}`;
     try {
       const res = await fetch(targetUrl, init);
-      // Failover on gateway/server errors or missing route (5xx or 404 on sibling)
-      if (res.status >= 500 || (candidates.length > 1 && res.status === 404)) {
+      const contentType = res.headers.get('content-type') || '';
+
+      // If a static host returned HTML or 404 for an /api/ route, skip to next candidate
+      if (res.status === 404 || (contentType.includes('text/html') && path.startsWith('/api'))) {
+        lastError = new Error(`Route ${path} auf ${candidate.label} nicht gefunden (Status ${res.status})`);
+        continue;
+      }
+
+      // Failover on 5xx server errors
+      if (res.status >= 500) {
         lastError = new Error(`Backend (${candidate.label}) antwortete mit Status ${res.status}`);
         continue;
       }
@@ -177,32 +230,48 @@ export async function initOrSyncSession(
     headers['X-Manual-Generate'] = 'true';
   }
 
-  const { response, runtime, sessionId, sessionToken } = await fetchWithDualFailover(
-    '/api/sessions',
-    {
-      method: 'POST',
-      headers,
-    },
-    effectiveConfig
-  );
+  try {
+    const { response, runtime, sessionId, sessionToken } = await fetchWithDualFailover(
+      '/api/sessions',
+      {
+        method: 'POST',
+        headers,
+      },
+      effectiveConfig
+    );
 
-  const data = (await response.json()) as {
-    sessionId?: string;
-    sessionToken?: string;
-    storeMode?: string;
-    error?: string;
-  };
+    let data: {
+      sessionId?: string;
+      sessionToken?: string;
+      storeMode?: string;
+      error?: string;
+    } = {};
 
-  if (!response.ok) {
-    throw new Error(data.error || `Session-Anfrage fehlgeschlagen (${response.status}).`);
+    try {
+      data = (await response.json()) as typeof data;
+    } catch {
+      // Non-json response
+    }
+
+    if (!response.ok) {
+      throw new Error(data.error || `Session-Anfrage fehlgeschlagen (${response.status}).`);
+    }
+
+    return {
+      sessionId: data.sessionId || sessionId || effectiveConfig.sessionId || crypto.randomUUID(),
+      sessionToken: data.sessionToken || sessionToken || effectiveConfig.sessionToken,
+      runtime,
+      storeMode: data.storeMode || 'signed-memory',
+    };
+  } catch (err) {
+    // Graceful fallback for initial boot on static mirrors or transient disconnects
+    return {
+      sessionId: effectiveConfig.sessionId || crypto.randomUUID(),
+      sessionToken: effectiveConfig.sessionToken || '',
+      runtime: 'serverfull',
+      storeMode: 'signed-memory',
+    };
   }
-
-  return {
-    sessionId: data.sessionId || sessionId || effectiveConfig.sessionId || crypto.randomUUID(),
-    sessionToken: data.sessionToken || sessionToken || effectiveConfig.sessionToken,
-    runtime,
-    storeMode: data.storeMode || 'signed-memory',
-  };
 }
 
 export async function fetchEnvironmentReadiness(

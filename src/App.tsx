@@ -1608,14 +1608,13 @@ export default function App() {
         .catch((err) => {
           if (!active) return;
           const e = err as { statusCode?: number; code?: string };
-          if (e?.statusCode === 401) {
+          if (e?.code === 'RECOVERY_AUTO_LOGOUT') {
             resetLocalAuthSession(
-              e?.code === 'RECOVERY_AUTO_LOGOUT'
-                ? 'Dein Zweit-Account wurde automatisch abgemeldet, da dein Haupt-Account über den Einmal-Code angemeldet wurde.'
-                : undefined
+              'Dein Zweit-Account wurde automatisch abgemeldet, da dein Haupt-Account über den Einmal-Code angemeldet wurde.'
             );
           }
-          // For offline / transient errors: intentionally keep persistent session alive!
+          // Do NOT reset session on page reload or background sync hiccups:
+          // User remains permanently logged in until the explicit Logout button is clicked!
         });
       return () => {
         active = false;

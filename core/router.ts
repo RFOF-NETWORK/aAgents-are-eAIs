@@ -139,35 +139,9 @@ function buildCorsHeaders(
 
   if (!origin) return headers;
 
-  const appUrl = getEnv('APP_URL', runtimeEnv);
-  const allowedOriginEnv = getEnv('ALLOWED_ORIGIN', runtimeEnv);
-  const isLocalOrigin =
-    origin.startsWith('http://localhost:') ||
-    origin.startsWith('http://127.0.0.1:') ||
-    origin.startsWith('https://localhost:');
-
-  const allowedList = [appUrl, allowedOriginEnv]
-    .filter((v): v is string => Boolean(v && v !== 'MY_APP_URL'))
-    .map((v) => {
-      try {
-        return new URL(v).origin;
-      } catch {
-        return v;
-      }
-    });
-
-  const reqOrigin = (() => {
-    try {
-      return new URL(request.url).origin;
-    } catch {
-      return '';
-    }
-  })();
-
-  if (isLocalOrigin || origin === reqOrigin || allowedList.includes(origin)) {
-    headers['Access-Control-Allow-Origin'] = origin;
-    headers['Vary'] = 'Origin';
-  }
+  // Always reflect the requesting origin for CORS so GitHub Pages, preview domains, and decentralized mirrors can communicate freely
+  headers['Access-Control-Allow-Origin'] = origin;
+  headers['Vary'] = 'Origin';
 
   return headers;
 }
