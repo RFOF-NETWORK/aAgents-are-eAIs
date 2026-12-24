@@ -15,6 +15,11 @@ import {
   toAiAgentDomain,
   toNetworkDomain,
 } from '../shared/pqcBlockchain.ts';
+import { getFederatedRepoById } from '../shared/repoFederation.ts';
+import {
+  fetchFederationOverview,
+  inspectFederatedRepo,
+} from './federationBridge.ts';
 import type {
   AgentChatMessage,
   AgentEntityType,
@@ -279,6 +284,7 @@ export async function handleApiRequest(
           'agent-store',
           'aapps-full-site',
           'targets-search',
+          'federation',
         ],
         timestamp: new Date().toISOString(),
       },
@@ -2282,6 +2288,59 @@ export async function handleApiRequest(
         errorObj?.statusCode || 400,
         baseHeaders
       );
+    }
+  }
+
+  if (request.method === 'GET' && pathname === '/api/federation/repos') {
+    try {
+      const callerGithubToken = request.headers.get('x-github-token') || undefined;
+      const forceRefresh = url.searchParams.get('refresh') === 'true';
+      const overview = await fetchFederationOverview({
+        runtime: context.runtime,
+        callerGithubToken,
+        runtimeEnv: context.runtimeEnv,
+        forceRefresh,
+      });
+      return jsonResponse(overview, 200, baseHeaders);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Federation-Status konnte nicht geladen werden.';
+      return jsonResponse({ error: msg }, 500, baseHeaders);
+    }
+  }
+
+  if (request.method === 'GET' && pathname.startsWith('/api/federation/repos/')) {
+    const rawId = decodeURIComponent(pathname.slice('/api/federation/repos/'.length)).trim();
+    const spec = getFederatedRepoById(rawId);
+    if (!spec) {
+      return jsonResponse(
+        { error: `Unbekanntes föderiertes Repository: ${rawId}` },
+        404,
+        baseHeaders
+      );
+    }
+    try {
+      const callerGithubToken = request.headers.get('x-github-token') || undefined;
+      const forceRefresh = url.searchParams.get('refresh') === 'true';
+      const repoStatus = await inspectFederatedRepo(spec, {
+        callerGithubToken,
+        runtimeEnv: context.runtimeEnv,
+        forceRefresh,
+      });
+      return jsonResponse(
+        {
+          hubRepo: 'RFOF-NETWORK/aAgents-are-eAIs',
+          sourceReposModified: false,
+          runtime: context.runtime,
+          repo: repoStatus,
+        },
+        200,
+        baseHeaders
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Repository-Status konnte nicht geprüft werden.';
+      return jsonResponse({ error: msg }, 500, baseHeaders);
     }
   }
 

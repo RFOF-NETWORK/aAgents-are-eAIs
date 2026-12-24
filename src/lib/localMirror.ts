@@ -575,8 +575,15 @@ export async function mirrorLoginAccount(
     return { user: toAuthUser(acc), authToken: makeMirrorToken(acc.userKey) };
   }
 
+  const isReservedCloudAccount =
+    userKey === 'rfof-network' || userKey === 'satoramy' || userKey === 'satoramys';
+
   throw new Error(
-    'Cloud-Backend nicht erreichbar (404 / noch nicht veröffentlicht). Klicke rechts auf „System-Wallet verbinden & eintreten“ für sofortigen Zugang oder hinterlege unter „Live Backend-URL“ eine aktive Cloud-URL.'
+    isReservedCloudAccount
+      ? 'Das Cloud-Konto @' +
+        cleanName +
+        ' wird serverseitig geprüft — die Shared-App-URL liefert aktuell noch HTTP 404 (im AI Studio noch nicht über Publish/Share veröffentlicht). Aktiviere Publish/Share oder trage unter „Live Backend-URL“ (?api=...) eine laufende Cloud-URL ein.'
+      : 'Cloud-Backend aktuell noch nicht erreichbar (HTTP 404). Dieses Konto ist noch nicht im lokalen Browser-Mirror gespeichert. Nutze unten „System-Wallet sofort verbinden“, registriere hier ein lokales Konto oder veröffentliche die Cloud-App im AI Studio (Publish/Share).'
   );
 }
 

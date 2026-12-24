@@ -2667,6 +2667,7 @@ export default function App() {
             onRefreshEcosystemStats={() => void handleRefreshEcosystemStats(selectedChainNetwork)}
             selectedNetwork={selectedChainNetwork}
             onSelectNetwork={(net) => void handleSelectChainNetwork(net)}
+            dualBackendConfig={dualBackendConfig}
           />
         ) : (
           <>

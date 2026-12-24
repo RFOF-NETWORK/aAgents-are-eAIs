@@ -16,8 +16,15 @@ import {
   Wallet,
 } from 'lucide-react';
 import heroVaultImg from '../assets/images/hero_codetrace_vault_1797584533765.jpg';
-import type { BackendPreference, RuntimeTarget } from '../lib/dualClient';
+import {
+  isStaticDeploymentHost,
+  probeBackendHealth,
+  type BackendPreference,
+  type DualBackendConfig,
+  type RuntimeTarget,
+} from '../lib/dualClient';
 import type { ChainNetworkId, EcosystemPublicStats } from '../types/scanner';
+import { FederationBridgePanel } from './FederationBridgePanel';
 import { LandingEcosystemCharts } from './LandingEcosystemCharts';
 
 interface LandingGateViewProps {
@@ -63,6 +70,7 @@ interface LandingGateViewProps {
   onRefreshEcosystemStats: () => void;
   selectedNetwork: ChainNetworkId;
   onSelectNetwork: (network: ChainNetworkId) => void;
+  dualBackendConfig: DualBackendConfig;
 }
 
 export function LandingGateView({
@@ -92,6 +100,7 @@ export function LandingGateView({
   onRefreshEcosystemStats,
   selectedNetwork,
   onSelectNetwork,
+  dualBackendConfig,
 }: LandingGateViewProps) {
   const [heroImgFailed, setHeroImgFailed] = useState(false);
 
@@ -124,20 +133,36 @@ export function LandingGateView({
     }
   });
   const [backendUrlSavedNotice, setBackendUrlSavedNotice] = useState<string | null>(null);
+  const [backendUrlCheckOk, setBackendUrlCheckOk] = useState<boolean | null>(null);
+  const [checkingBackendUrl, setCheckingBackendUrl] = useState(false);
 
-  const handleSaveCustomBackendUrl = () => {
+  const handleSaveCustomBackendUrl = async () => {
     if (typeof window === 'undefined') return;
-    const cleaned = customBackendUrl.trim().replace(/\/+$/, '');
+    const cleaned = customBackendUrl.trim().replace(/\/+$/, '').replace(/\/serverless$/, '');
     try {
-      if (cleaned) {
-        window.localStorage.setItem('codetrace_backend_api_url', cleaned);
-        setBackendUrlSavedNotice('Backend-URL gespeichert. Klicke jetzt auf „Full Cloud verbinden“ zum Testen.');
-      } else {
+      if (!cleaned) {
         window.localStorage.removeItem('codetrace_backend_api_url');
+        setBackendUrlCheckOk(null);
         setBackendUrlSavedNotice('Benutzerdefinierte Backend-URL zurückgesetzt.');
+        return;
+      }
+      setCheckingBackendUrl(true);
+      const probe = await probeBackendHealth(cleaned);
+      if (probe.normalizedBaseUrl) {
+        window.localStorage.setItem('codetrace_backend_api_url', probe.normalizedBaseUrl);
+        setCustomBackendUrl(probe.normalizedBaseUrl);
+      }
+      setBackendUrlCheckOk(probe.ok);
+      setBackendUrlSavedNotice(probe.message);
+      if (probe.ok && probe.runtime) {
+        setConnectMessage(probe.message);
+        onRefreshEcosystemStats();
       }
     } catch {
+      setBackendUrlCheckOk(false);
       setBackendUrlSavedNotice('Konnte URL nicht im lokalen Browser-Speicher ablegen.');
+    } finally {
+      setCheckingBackendUrl(false);
     }
   };
 
@@ -487,6 +512,27 @@ export function LandingGateView({
           </div>
         </div>
 
+        {isStaticDeploymentHost() && activeRuntime === 'offline' && (
+          <div className="px-6 py-3 bg-amber-50 border-b border-amber-200 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950">
+            <p className="leading-relaxed">
+              <strong>GitHub Pages Mirror aktiv:</strong> Die Cloud-URL liefert aktuell{' '}
+              <strong>HTTP 404</strong> (im AI Studio noch nicht über{' '}
+              <strong>Publish / Share</strong> veröffentlicht). Dashboard &amp; Chain zeigen den
+              synchronisierten Global-Snapshot; für Cloud-Logins wie{' '}
+              <strong>@RFOF-NETWORK</strong> bitte Publish/Share aktivieren oder eine erreichbare
+              Backend-URL speichern.
+            </p>
+            <button
+              type="button"
+              disabled={authLoading}
+              onClick={() => void onWalletRegister({ generateSystemWallet: true })}
+              className="px-3 py-1.5 text-xs font-semibold text-amber-950 bg-white border border-amber-300 rounded-lg hover:bg-amber-100 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              Sofort mit System-Wallet starten
+            </button>
+          </div>
+        )}
+
         <div className="p-6 grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
           {/* LEFT: Parallel Login / Wallet Credentials Card (Auto-Connects on Login) */}
           <div
@@ -821,19 +867,30 @@ export function LandingGateView({
               )}
 
               {authError && !recoveryActive && (
-                <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 space-y-1.5">
-                  <div>{authError}</div>
-                  {authError.includes('?api=') && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onChangeFocus('connect');
-                        document.getElementById('landing-custom-backend-url')?.focus();
-                      }}
-                      className="text-[11px] font-semibold text-blue-700 underline hover:text-blue-900 cursor-pointer"
-                    >
-                      Backend-URL rechts im Connect-Bereich eintragen →
-                    </button>
+                <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-800 space-y-2">
+                  <div className="leading-relaxed">{authError}</div>
+                  {/(404|\?api=|Live Backend-URL|Browser-Mirror|Publish\/Share)/i.test(authError) && (
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        disabled={authLoading}
+                        onClick={() => void onWalletRegister({ generateSystemWallet: true })}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold text-white bg-blue-700 rounded-md hover:bg-blue-800 transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <Wallet className="w-3 h-3" aria-hidden="true" />
+                        <span>System-Wallet sofort verbinden &amp; eintreten</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onChangeFocus('connect');
+                          document.getElementById('landing-custom-backend-url')?.focus();
+                        }}
+                        className="text-[11px] font-semibold text-blue-700 underline hover:text-blue-900 cursor-pointer whitespace-nowrap"
+                      >
+                        Backend-URL rechts eintragen →
+                      </button>
+                    </div>
                   )}
                 </div>
               )}
@@ -961,14 +1018,25 @@ export function LandingGateView({
                   />
                   <button
                     type="button"
-                    onClick={handleSaveCustomBackendUrl}
-                    className="px-3 py-1.5 text-xs font-medium text-slate-800 bg-slate-100 border border-slate-200 rounded-lg hover:bg-slate-200 transition-colors cursor-pointer whitespace-nowrap"
+                    disabled={checkingBackendUrl}
+                    onClick={() => void handleSaveCustomBackendUrl()}
+                    className="px-3 py-1.5 text-xs font-medium text-slate-800 bg-slate-100 border border-slate-200 rounded-lg hover:bg-slate-200 disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap"
                   >
-                    URL speichern
+                    {checkingBackendUrl ? 'Prüfe...' : 'URL speichern & prüfen'}
                   </button>
                 </div>
                 {backendUrlSavedNotice && (
-                  <p className="text-[11px] text-blue-700">{backendUrlSavedNotice}</p>
+                  <p
+                    className={`text-[11px] leading-relaxed ${
+                      backendUrlCheckOk === true
+                        ? 'text-emerald-700 font-medium'
+                        : backendUrlCheckOk === false
+                        ? 'text-amber-800'
+                        : 'text-blue-700'
+                    }`}
+                  >
+                    {backendUrlSavedNotice}
+                  </p>
                 )}
               </div>
 
@@ -1125,6 +1193,9 @@ export function LandingGateView({
           })}
         </div>
       </section>
+
+      {/* SECTION 4: Non-Invasive Full-Stack Multi-Repo Federation Bridge */}
+      <FederationBridgePanel config={dualBackendConfig} />
     </div>
   );
 }

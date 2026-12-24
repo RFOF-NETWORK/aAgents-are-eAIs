@@ -3,6 +3,10 @@ import {
   extractBestMatchingWindow,
 } from '../../shared/similarity';
 import type { DeterministicMultiLinkTopology } from '../../shared/pqcBlockchain';
+import {
+  buildStaticFederationOverview,
+  type FederationBridgeOverview,
+} from '../../shared/repoFederation';
 import type { HistoryEntry } from '../components/HistoryView';
 import type {
   AccountVaultInfo,
@@ -164,30 +168,39 @@ export function resolveCandidateBases(config: DualBackendConfig): Array<{
       ? rawServerless
       : '';
 
-  let envRemoteBase = '';
+  let userConfiguredRemoteBase = '';
   if (typeof window !== 'undefined') {
     const paramApi = new URLSearchParams(window.location.search).get('api');
     if (paramApi) {
-      envRemoteBase = sanitizeBaseUrl(paramApi) || '';
+      userConfiguredRemoteBase = sanitizeBaseUrl(paramApi) || '';
     }
   }
-  if (!envRemoteBase && typeof window !== 'undefined') {
+  if (!userConfiguredRemoteBase && typeof window !== 'undefined') {
     try {
       const stored = window.localStorage.getItem('codetrace_backend_api_url');
       if (stored) {
-        envRemoteBase = sanitizeBaseUrl(stored) || '';
+        userConfiguredRemoteBase = sanitizeBaseUrl(stored) || '';
       }
     } catch {
       // Ignore localStorage read errors
     }
   }
+  userConfiguredRemoteBase = userConfiguredRemoteBase.replace(/\/serverless$/, '');
+  if (isIncompatibleDevOrigin(userConfiguredRemoteBase)) {
+    userConfiguredRemoteBase = '';
+  }
+
+  let envRemoteBase = userConfiguredRemoteBase;
   if (
     !envRemoteBase &&
     typeof import.meta !== 'undefined' &&
     import.meta.env &&
     typeof import.meta.env.VITE_BACKEND_API_URL === 'string'
   ) {
-    envRemoteBase = sanitizeBaseUrl(import.meta.env.VITE_BACKEND_API_URL) || '';
+    envRemoteBase = (sanitizeBaseUrl(import.meta.env.VITE_BACKEND_API_URL) || '').replace(
+      /\/serverless$/,
+      ''
+    );
   }
 
   if (isIncompatibleDevOrigin(envRemoteBase)) {
@@ -200,7 +213,10 @@ export function resolveCandidateBases(config: DualBackendConfig): Array<{
   }
 
   const serverfullEntry = { label: 'serverfull' as const, baseUrl: envRemoteBase };
-  const serverlessEntry = cleanServerless
+  const useCustomServerlessFirst = Boolean(userConfiguredRemoteBase);
+  const serverlessEntry = useCustomServerlessFirst
+    ? { label: 'serverless' as const, baseUrl: `${userConfiguredRemoteBase}/serverless` }
+    : cleanServerless
     ? { label: 'serverless' as const, baseUrl: cleanServerless }
     : envRemoteBase
     ? { label: 'serverless' as const, baseUrl: `${envRemoteBase}/serverless` }
@@ -232,6 +248,70 @@ export function resolveCandidateBases(config: DualBackendConfig): Array<{
     seen.add(key);
     return true;
   });
+}
+
+export async function probeBackendHealth(rawUrl: string): Promise<{
+  ok: boolean;
+  normalizedBaseUrl: string;
+  status?: number;
+  runtime?: 'serverfull' | 'serverless';
+  message: string;
+}> {
+  const sanitized = sanitizeBaseUrl(rawUrl);
+  if (sanitized === null || !sanitized) {
+    return {
+      ok: false,
+      normalizedBaseUrl: '',
+      message: 'Bitte eine gültige https://-URL (oder http://localhost:3000) angeben.',
+    };
+  }
+  const normalizedBaseUrl = sanitized.replace(/\/serverless$/, '');
+  if (isIncompatibleDevOrigin(normalizedBaseUrl)) {
+    return {
+      ok: false,
+      normalizedBaseUrl,
+      message:
+        'Eine ais-dev-Preview-URL blockiert Fremd-Domains per Google-Cookie-Check. Bitte die veröffentlichte Shared-App-URL (ais-pre-...) oder eine eigene Cloud-URL nutzen.',
+    };
+  }
+
+  for (const mode of ['serverfull', 'serverless'] as const) {
+    const endpoint =
+      mode === 'serverless'
+        ? `${normalizedBaseUrl}/serverless/api/health`
+        : `${normalizedBaseUrl}/api/health`;
+    try {
+      const res = await fetch(endpoint, { method: 'GET' });
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (res.ok && !ct.includes('text/html')) {
+        return {
+          ok: true,
+          normalizedBaseUrl,
+          status: res.status,
+          runtime: mode,
+          message: `Cloud-Backend erreichbar (${mode === 'serverless' ? 'Less Cloud' : 'Full Cloud'} · HTTP ${res.status}). Du kannst dich jetzt normal anmelden.`,
+        };
+      }
+      if (res.status === 404) {
+        return {
+          ok: false,
+          normalizedBaseUrl,
+          status: 404,
+          message:
+            'Server antwortet mit HTTP 404 (noch nicht veröffentlicht). Bitte im AI Studio auf Publish / Share klicken, damit die Shared-App-URL online geht.',
+        };
+      }
+    } catch {
+      // Try next mode
+    }
+  }
+
+  return {
+    ok: false,
+    normalizedBaseUrl,
+    message:
+      'Backend derzeit nicht erreichbar (Netzwerk/CORS oder noch nicht veröffentlicht). System-Wallet-Zugang funktioniert weiterhin sofort im Browser-Mirror.',
+  };
 }
 
 function buildAuthHeaders(config: DualBackendConfig, json = true): Record<string, string> {
@@ -580,6 +660,37 @@ export async function fetchDeterministicTopology(
       return { topology: data.topology, runtime };
     },
     () => ({ topology: mirrorGetDeterministicTopology(network), runtime: 'offline' })
+  );
+}
+
+export async function fetchFederationOverview(
+  config: DualBackendConfig,
+  options?: { forceRefresh?: boolean }
+): Promise<FederationBridgeOverview> {
+  return withMirrorFallback(
+    config,
+    async () => {
+      const query = options?.forceRefresh ? '?refresh=true' : '';
+      const { response, runtime } = await fetchWithDualFailover(
+        `/api/federation/repos${query}`,
+        {
+          method: 'GET',
+          headers: buildAuthHeaders(config, false),
+        },
+        config
+      );
+      const data = (await parseJsonSafe(response)) as FederationBridgeOverview & {
+        error?: string;
+      };
+      if (!response.ok || !Array.isArray(data.repos)) {
+        throw serverError(
+          data.error || `Federation-Status konnte nicht geladen werden (${response.status}).`,
+          response.status
+        );
+      }
+      return { ...data, runtime };
+    },
+    () => buildStaticFederationOverview('offline')
   );
 }
 
