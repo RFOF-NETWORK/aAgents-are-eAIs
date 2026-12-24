@@ -15,6 +15,17 @@ import {
   toAiAgentDomain,
   toNetworkDomain,
 } from '../shared/pqcBlockchain.ts';
+import {
+  computeCoherentEpochPlan,
+  GITHUB_PAGES_ORIGIN_URL,
+  PUBLISHED_SHARED_BACKEND_URL,
+} from '../shared/epochSync.ts';
+import {
+  AAGENT_SYSTEM_GATEWAY_EXTENSION,
+  buildAAgentGatewayAuditSummary,
+  mergeGatewayHistories,
+  SEEDED_GATEWAY_ARCHIVE,
+} from '../shared/sessionGatewayArchive.ts';
 import { getFederatedRepoById } from '../shared/repoFederation.ts';
 import {
   fetchFederationOverview,
@@ -103,6 +114,10 @@ import {
   getEcoLinkHubStatus,
   registerEcoLinkExtension,
 } from './ecoLinkHub.ts';
+import {
+  getGatewayArchiveIndex,
+  readGatewayArchivePage,
+} from './gatewayArchive.ts';
 import { getMaskedRuntimeIdentity } from './systemSealedVault.ts';
 
 const ALLOWED_LANGUAGES = new Set<LanguageOption>([
@@ -142,6 +157,45 @@ function sanitizeFolderFiles(raw: unknown): FolderFileItem[] {
     clean.push({ path, content });
   }
   return clean;
+}
+
+let sharedBackendProbeCache: {
+  reachable: boolean;
+  status: number | null;
+  checkedAt: string;
+  checkedAtMs: number;
+} | null = null;
+
+async function probePublishedSharedBackend(): Promise<{
+  reachable: boolean;
+  status: number | null;
+  checkedAt: string;
+}> {
+  const nowMs = Date.now();
+  if (sharedBackendProbeCache && nowMs - sharedBackendProbeCache.checkedAtMs < 60_000) {
+    return {
+      reachable: sharedBackendProbeCache.reachable,
+      status: sharedBackendProbeCache.status,
+      checkedAt: sharedBackendProbeCache.checkedAt,
+    };
+  }
+  const checkedAt = new Date(nowMs).toISOString();
+  try {
+    const res = await fetch(`${PUBLISHED_SHARED_BACKEND_URL}/api/health`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(3000),
+    });
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    const reachable = res.ok && !ct.includes('text/html');
+    sharedBackendProbeCache = { reachable, status: res.status, checkedAt, checkedAtMs: nowMs };
+  } catch {
+    sharedBackendProbeCache = { reachable: false, status: null, checkedAt, checkedAtMs: nowMs };
+  }
+  return {
+    reachable: sharedBackendProbeCache.reachable,
+    status: sharedBackendProbeCache.status,
+    checkedAt: sharedBackendProbeCache.checkedAt,
+  };
 }
 
 export interface RouterContext {
@@ -1293,7 +1347,28 @@ export async function handleApiRequest(
         toAiAgentDomain(authUser.username || authUser.displayName, authUser.walletAddress, entityType)
       : 'gast.ai.agent';
 
-    const chain = await getChainLedgerStatus(context.runtimeEnv);
+    const [chain, testnetChain, gwIndex, gwPage] = await Promise.all([
+      getChainLedgerStatus(context.runtimeEnv, 'mainnet'),
+      getChainLedgerStatus(context.runtimeEnv, 'testnet'),
+      getGatewayArchiveIndex(),
+      readGatewayArchivePage({ offset: 0, limit: 25 }),
+    ]);
+    const fusionHeights = await getFusionHeights({
+      mainnet: chain.blockHeight,
+      testnet: testnetChain.blockHeight,
+    });
+    const unifiedHeight = fusionHeights.mainnet.unifiedGlobalHeight;
+    const allGateways = gwPage.items;
+    const gatewayRegistrySummary = [
+      buildAAgentGatewayAuditSummary(allGateways, unifiedHeight),
+      `Unbegrenztes Endlos-Archiv: ${gwIndex.totalCount} Links gesamt in ${gwIndex.segmentsCount} Monats-Segmenten (kein Limit).`,
+      gwIndex.oldestEntry
+        ? `Allerältester gespeicherter Link: ${gwIndex.oldestEntry.sessionId} (${gwIndex.oldestEntry.createdAt})`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
     const cleanHistory = Array.isArray(body?.history)
       ? body.history.slice(-12).flatMap((h) => {
           if (!h || typeof h !== 'object') return [];
@@ -1316,10 +1391,12 @@ export async function handleApiRequest(
       actorDomain,
       entityType,
       walletAddress: authUser?.walletAddress,
-      blockHeight: chain.blockHeight,
+      blockHeight: unifiedHeight,
       pqcStrategy: authUser?.pqcStrategy || 'hybrid-ml-dsa-87',
       workspaceSummary:
         typeof body?.workspaceSummary === 'string' ? body.workspaceSummary : undefined,
+      gatewayRegistrySummary,
+      gatewayCount: gwIndex.totalCount,
     });
 
     return jsonResponse(
@@ -1328,12 +1405,69 @@ export async function handleApiRequest(
         usedGemini: reply.usedGemini,
         entityType,
         actorDomain,
-        blockHeight: chain.blockHeight,
+        blockHeight: unifiedHeight,
+        gatewayCount: gwIndex.totalCount,
+        unlimitedArchive: true,
+        gatewaySegmentsCount: gwIndex.segmentsCount,
+        gatewayExtensionDomain: AAGENT_SYSTEM_GATEWAY_EXTENSION.extensionDomain,
         runtime: context.runtime,
       },
       200,
       baseHeaders
     );
+  }
+
+  if (request.method === 'GET' && pathname === '/api/aagent/gateways') {
+    try {
+      const offsetParam = Number(url.searchParams.get('offset') ?? '0');
+      const limitParam = Number(url.searchParams.get('limit') ?? '50');
+      const segmentParam = url.searchParams.get('segment')?.trim() || undefined;
+      const [page, maskedIdentity, mainChain, testChain] = await Promise.all([
+        readGatewayArchivePage({
+          offset: Number.isFinite(offsetParam) ? offsetParam : 0,
+          limit: Number.isFinite(limitParam) ? limitParam : 50,
+          segmentKey: segmentParam,
+        }),
+        getMaskedRuntimeIdentity(context.runtimeEnv),
+        getChainLedgerStatus(context.runtimeEnv, 'mainnet'),
+        getChainLedgerStatus(context.runtimeEnv, 'testnet'),
+      ]);
+      const fusionHeights = await getFusionHeights({
+        mainnet: mainChain.blockHeight,
+        testnet: testChain.blockHeight,
+      });
+      return jsonResponse(
+        {
+          extension: AAGENT_SYSTEM_GATEWAY_EXTENSION,
+          unlimited: true,
+          totalCount: page.totalCount,
+          offset: page.offset,
+          limit: page.limit,
+          hasMore: page.hasMore,
+          segmentsCount: page.segmentsCount,
+          segments: page.segments,
+          gateways: page.items,
+          maskedVaultId: maskedIdentity.vaultId,
+          rawSecretsExposed: false,
+          accountBindings: maskedIdentity.accountBindings,
+          chainHeights: {
+            mainnetUnified: fusionHeights.mainnet.unifiedGlobalHeight,
+            testnetUnified: fusionHeights.testnet.unifiedGlobalHeight,
+            mainnetLive: mainChain.blockHeight,
+            testnetLive: testChain.blockHeight,
+          },
+          runtime: context.runtime,
+        },
+        200,
+        baseHeaders
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'aAgent Gateway-History konnte nicht geladen werden.';
+      return jsonResponse({ error: msg }, 500, baseHeaders);
+    }
   }
 
   if (request.method === 'GET' && pathname === '/api/docs/ledger') {
@@ -2513,6 +2647,44 @@ export async function handleApiRequest(
     const record = await runChainBackupCycle(tier, context.runtimeEnv);
     const backups = await getChainBackupGuaranteeStatus();
     return jsonResponse({ record, backups, runtime: context.runtime }, 200, baseHeaders);
+  }
+
+  if (request.method === 'GET' && pathname === '/api/chain/sync-epoch') {
+    try {
+      const network = normalizeChainNetwork(url.searchParams.get('network'));
+      const [fusion, backups, sharedProbe] = await Promise.all([
+        getChainFusionStatus(network, context.runtime, context.runtimeEnv),
+        getChainBackupGuaranteeStatus(),
+        probePublishedSharedBackend(),
+      ]);
+      const epochPlan = computeCoherentEpochPlan({
+        network,
+        verifiedHeight: fusion.report.unifiedGlobalHeight,
+        snapshotHeight: fusion.report.snapshotHeight,
+        liveHeight: fusion.report.liveHeight,
+      });
+      return jsonResponse(
+        {
+          epochPlan,
+          publishedSharedUrl: PUBLISHED_SHARED_BACKEND_URL,
+          githubPagesUrl: GITHUB_PAGES_ORIGIN_URL,
+          sharedBackendReachable: sharedProbe.reachable,
+          sharedBackendHttpStatus: sharedProbe.status,
+          sharedBackendCheckedAt: sharedProbe.checkedAt,
+          liveSaveIntervalSeconds: backups.liveIntervalSeconds,
+          lastLiveSaveAt: backups.lastLiveSaveAt,
+          runtime: context.runtime,
+        },
+        200,
+        baseHeaders
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Epochen-Synchronisationsstatus konnte nicht geladen werden.';
+      return jsonResponse({ error: msg }, 500, baseHeaders);
+    }
   }
 
   if (request.method === 'GET' && pathname === '/api/hub/extensions') {

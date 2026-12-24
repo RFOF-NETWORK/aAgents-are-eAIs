@@ -13,6 +13,15 @@ import {
   parseJsonSafe,
   type DualBackendConfig,
 } from '../lib/dualClient';
+import {
+  computeCoherentEpochPlan,
+  type CoherentEpochPlan,
+} from '../../shared/epochSync';
+import {
+  AAGENT_SYSTEM_GATEWAY_EXTENSION,
+  SEEDED_GATEWAY_ARCHIVE,
+  type ArchivedGatewayRecord,
+} from '../../shared/sessionGatewayArchive';
 import type { ChainNetworkId } from '../types/scanner';
 
 interface FusionSourceSummary {
@@ -104,6 +113,15 @@ interface EcoLinkHubStatus {
   extensions: EcoLinkExtensionNode[];
 }
 
+interface SyncEpochResponse {
+  epochPlan: CoherentEpochPlan;
+  publishedSharedUrl: string;
+  githubPagesUrl: string;
+  sharedBackendReachable: boolean;
+  sharedBackendHttpStatus: number | null;
+  sharedBackendCheckedAt: string;
+}
+
 interface ChainFusionPanelProps {
   selectedNetwork: ChainNetworkId;
   dualBackendConfig: DualBackendConfig;
@@ -171,6 +189,13 @@ export function ChainFusionPanel({
   const [data, setData] = useState<ChainFusionResponse | null>(null);
   const [backupStatus, setBackupStatus] = useState<BackupGuaranteeStatus | null>(null);
   const [ecoHub, setEcoHub] = useState<EcoLinkHubStatus | null>(null);
+  const [epochSync, setEpochSync] = useState<SyncEpochResponse | null>(null);
+  const [gateways, setGateways] = useState<ArchivedGatewayRecord[]>(SEEDED_GATEWAY_ARCHIVE);
+  const [gatewayTotalCount, setGatewayTotalCount] = useState<number>(SEEDED_GATEWAY_ARCHIVE.length);
+  const [gatewaySegmentsCount, setGatewaySegmentsCount] = useState<number>(1);
+  const [gatewayHasMore, setGatewayHasMore] = useState<boolean>(false);
+  const [loadingMoreGateways, setLoadingMoreGateways] = useState(false);
+  const [showAllGateways, setShowAllGateways] = useState(false);
   const [loading, setLoading] = useState(false);
   const [busyImport, setBusyImport] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -179,7 +204,7 @@ export function ChainFusionPanel({
   const loadFusion = useCallback(async () => {
     setLoading(true);
     try {
-      const [fusionRes, backupRes, hubRes] = await Promise.all([
+      const [fusionRes, backupRes, hubRes, epochRes, gwRes] = await Promise.all([
         fetchWithDualFailover(
           `/api/chain/fusion?network=${encodeURIComponent(selectedNetwork)}`,
           { method: 'GET' },
@@ -189,6 +214,14 @@ export function ChainFusionPanel({
           () => null
         ),
         fetchWithDualFailover('/api/hub/extensions', { method: 'GET' }, dualBackendConfig).catch(
+          () => null
+        ),
+        fetchWithDualFailover(
+          `/api/chain/sync-epoch?network=${encodeURIComponent(selectedNetwork)}`,
+          { method: 'GET' },
+          dualBackendConfig
+        ).catch(() => null),
+        fetchWithDualFailover('/api/aagent/gateways', { method: 'GET' }, dualBackendConfig).catch(
           () => null
         ),
       ]);
@@ -210,6 +243,39 @@ export function ChainFusionPanel({
         const hJson = (await parseJsonSafe(hubRes.response)) as { hub?: EcoLinkHubStatus };
         if (hJson?.hub) {
           setEcoHub(hJson.hub);
+        }
+      }
+      if (epochRes && epochRes.response.ok) {
+        const eJson = (await parseJsonSafe(epochRes.response)) as SyncEpochResponse;
+        if (eJson?.epochPlan) {
+          setEpochSync(eJson);
+        }
+      }
+      if (gwRes && gwRes.response.ok) {
+        const gJson = (await parseJsonSafe(gwRes.response)) as {
+          gateways?: ArchivedGatewayRecord[];
+          totalCount?: number;
+          segmentsCount?: number;
+          hasMore?: boolean;
+        };
+        if (Array.isArray(gJson?.gateways) && gJson.gateways.length > 0) {
+          setGateways((prev) => {
+            if (prev.length <= 50) return gJson.gateways!;
+            const byId = new Map(prev.map((g) => [g.sessionId, g]));
+            for (const item of gJson.gateways!) byId.set(item.sessionId, item);
+            return Array.from(byId.values()).sort(
+              (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
+            );
+          });
+        }
+        if (typeof gJson?.totalCount === 'number') {
+          setGatewayTotalCount(gJson.totalCount);
+        }
+        if (typeof gJson?.segmentsCount === 'number') {
+          setGatewaySegmentsCount(gJson.segmentsCount);
+        }
+        if (typeof gJson?.hasMore === 'boolean') {
+          setGatewayHasMore(gJson.hasMore);
         }
       }
     } catch {
@@ -488,6 +554,61 @@ export function ChainFusionPanel({
             </div>
           </div>
         )}
+        {data && (() => {
+          const plan =
+            epochSync?.epochPlan ??
+            computeCoherentEpochPlan({
+              network: selectedNetwork,
+              verifiedHeight: data.report.unifiedGlobalHeight,
+              snapshotHeight: data.report.snapshotHeight,
+              liveHeight: data.report.liveHeight,
+            });
+          const sharedReachable = epochSync?.sharedBackendReachable ?? false;
+          const sharedStatus = epochSync?.sharedBackendHttpStatus;
+          return (
+            <div className="pt-4 border-t border-slate-100 space-y-2 text-[11px]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-slate-900">
+                  Zeit- &amp; Agent-Planungs-Sync (Live-Node ↔ Repo-Page)
+                </span>
+                <span
+                  className={`font-medium ${
+                    sharedReachable ? 'text-emerald-700' : 'text-amber-700'
+                  }`}
+                >
+                  {sharedReachable
+                    ? 'Shared-App-URL online (1:1 Sync aktiv)'
+                    : `Shared-App-URL offline${sharedStatus ? ` (HTTP ${sharedStatus})` : ''}`}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-1.5">
+                  <div className="text-[10px] text-slate-500">UTC-Epochen-Takt (alle {plan.intervalSeconds} Sek)</div>
+                  <div className="font-mono font-semibold text-slate-900 tabular-nums">
+                    Slot #{plan.epochSlot} · Plan #{plan.plannedHeight}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-1.5">
+                  <div className="text-[10px] text-slate-500">Verifiziert vs. Zeitplan</div>
+                  <div className="font-mono font-semibold text-slate-900 tabular-nums">
+                    #{plan.verifiedHeight} ({plan.driftBlocks >= 0 ? `+${plan.driftBlocks}` : plan.driftBlocks} Drift)
+                  </div>
+                </div>
+                <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-1.5">
+                  <div className="text-[10px] text-slate-500">Nächster koordinierter Agent-Slot</div>
+                  <div className="font-mono font-semibold text-slate-900 tabular-nums">
+                    in {plan.secondsUntilNextSlot}s ({new Date(plan.nextPlannedSlotAt).toLocaleTimeString('de-DE')})
+                  </div>
+                </div>
+              </div>
+              {!sharedReachable && (
+                <p className="text-[10px] text-slate-600 leading-relaxed">
+                  Solange die veröffentlichte Shared-App-URL noch nicht online ist (Publish/Share), zeigt die GitHub-Pages-Seite automatisch den letzten Snapshot (#{data.report.snapshotHeight}). Nach dem Veröffentlichen gleichen sich beide Ansichten über den gemeinsamen UTC-Epochen-Plan automatisch 1:1 ab.
+                </p>
+              )}
+            </div>
+          );
+        })()}
         {ecoHub && (
           <div className="pt-4 border-t border-slate-100 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
@@ -522,6 +643,96 @@ export function ChainFusionPanel({
             </div>
           </div>
         )}
+        <div className="pt-4 border-t border-slate-100 space-y-2 text-[11px]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="space-y-0.5">
+              <div className="font-semibold text-slate-900">
+                aAgent Gateway-History Extension ({gatewayTotalCount} Links · kein Limit · {gatewaySegmentsCount} {gatewaySegmentsCount === 1 ? 'Segment' : 'Segmente'})
+              </div>
+              <div className="font-mono text-[10px] text-slate-500">
+                {AAGENT_SYSTEM_GATEWAY_EXTENSION.extensionDomain} · Segmentiertes Endlos-Archiv (RAM &amp; Browser entlastet)
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setShowAllGateways((prev) => !prev)}
+                className="px-2.5 py-1 text-[10px] font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-md hover:bg-blue-100 cursor-pointer"
+              >
+                {showAllGateways
+                  ? 'Kompakt anzeigen'
+                  : `Geladene ${gateways.length} anzeigen`}
+              </button>
+              {gatewayHasMore && (
+                <button
+                  type="button"
+                  disabled={loadingMoreGateways}
+                  onClick={() => {
+                    setLoadingMoreGateways(true);
+                    void fetchWithDualFailover(
+                      `/api/aagent/gateways?offset=${gateways.length}&limit=50`,
+                      { method: 'GET' },
+                      dualBackendConfig
+                    )
+                      .then(async (res) => {
+                        if (!res.response.ok) return;
+                        const gJson = (await parseJsonSafe(res.response)) as {
+                          gateways?: ArchivedGatewayRecord[];
+                          hasMore?: boolean;
+                          totalCount?: number;
+                        };
+                        if (Array.isArray(gJson.gateways)) {
+                          setGateways((prev) => {
+                            const byId = new Map(prev.map((g) => [g.sessionId, g]));
+                            for (const item of gJson.gateways!) byId.set(item.sessionId, item);
+                            return Array.from(byId.values()).sort(
+                              (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
+                            );
+                          });
+                        }
+                        if (typeof gJson.hasMore === 'boolean') setGatewayHasMore(gJson.hasMore);
+                        if (typeof gJson.totalCount === 'number') setGatewayTotalCount(gJson.totalCount);
+                        setShowAllGateways(true);
+                      })
+                      .catch(() => null)
+                      .finally(() => setLoadingMoreGateways(false));
+                  }}
+                  className="px-2.5 py-1 text-[10px] font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 disabled:opacity-60 cursor-pointer"
+                >
+                  {loadingMoreGateways ? 'Lade...' : 'Weitere laden'}
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="divide-y divide-slate-100 rounded-lg border border-slate-200 bg-slate-50/50 max-h-60 overflow-y-auto">
+            {(showAllGateways ? gateways : gateways.slice(0, 6)).map((gw) => (
+              <div
+                key={gw.sessionId}
+                className="px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[10px]"
+              >
+                <div className="min-w-0 space-y-0.5">
+                  <div className="font-mono font-semibold text-slate-800 truncate">
+                    {gw.gatewayPath}
+                    {gw.active ? ' · aktiv' : ''}
+                  </div>
+                  <div className="text-slate-500 truncate">
+                    {gw.maskId} · {new Date(gw.createdAt).toLocaleString('de-DE')} · {gw.runtime}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(gw.backendUrl);
+                    setNotice(`Gateway-Link ${gw.sessionId.slice(0, 8)} kopiert.`);
+                  }}
+                  className="px-2 py-0.5 rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 cursor-pointer shrink-0"
+                >
+                  Kopieren
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
       </div>
     </section>
   );

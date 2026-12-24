@@ -7,6 +7,10 @@ import {
   buildStaticFederationOverview,
   type FederationBridgeOverview,
 } from '../../shared/repoFederation';
+import {
+  mergeGatewayHistories,
+  SEEDED_GATEWAY_ARCHIVE,
+} from '../../shared/sessionGatewayArchive';
 import type { HistoryEntry } from '../components/HistoryView';
 import type {
   AccountVaultInfo,
@@ -101,7 +105,7 @@ export interface SessionInitResult {
 }
 
 const BACKEND_URL_HISTORY_STORAGE_KEY = 'codetrace_session_backend_url_history_v1';
-const MAX_LOCAL_BACKEND_URL_HISTORY = 30;
+const MAX_LOCAL_BACKEND_URL_HISTORY = 100; // Lightweight browser hot window; server archive is unlimited
 
 function stripGatewayAndServerlessSuffix(url: string): string {
   return url
@@ -137,26 +141,39 @@ export function buildSessionBackendUrls(
 }
 
 export function readSessionBackendUrlHistory(): SessionBackendUrlEntry[] {
-  if (typeof window === 'undefined') return [];
-  try {
-    const raw = window.localStorage.getItem(BACKEND_URL_HISTORY_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter(
-        (e): e is SessionBackendUrlEntry =>
-          Boolean(
-            e &&
-              typeof e === 'object' &&
-              typeof (e as SessionBackendUrlEntry).sessionId === 'string' &&
-              typeof (e as SessionBackendUrlEntry).backendUrl === 'string'
-          )
-      )
-      .slice(0, MAX_LOCAL_BACKEND_URL_HISTORY);
-  } catch {
-    return [];
+  let localEntries: SessionBackendUrlEntry[] = [];
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = window.localStorage.getItem(BACKEND_URL_HISTORY_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as unknown;
+        if (Array.isArray(parsed)) {
+          localEntries = parsed.filter(
+            (e): e is SessionBackendUrlEntry =>
+              Boolean(
+                e &&
+                  typeof e === 'object' &&
+                  typeof (e as SessionBackendUrlEntry).sessionId === 'string' &&
+                  typeof (e as SessionBackendUrlEntry).backendUrl === 'string'
+              )
+          );
+        }
+      }
+    } catch {
+      localEntries = [];
+    }
   }
+  return mergeGatewayHistories(localEntries, SEEDED_GATEWAY_ARCHIVE)
+    .slice(0, MAX_LOCAL_BACKEND_URL_HISTORY)
+    .map((item) => ({
+      sessionId: item.sessionId,
+      backendUrl: item.backendUrl,
+      serverlessBackendUrl: item.serverlessBackendUrl,
+      gatewayPath: item.gatewayPath,
+      runtime: item.runtime,
+      createdAt: item.createdAt,
+      active: item.active,
+    }));
 }
 
 function writeSessionBackendUrlHistory(entries: SessionBackendUrlEntry[]): void {
@@ -176,29 +193,22 @@ export function recordSessionBackendUrlLocally(
   remoteHistory?: SessionBackendUrlEntry[]
 ): SessionBackendUrlEntry[] {
   const current = readSessionBackendUrlHistory();
-  const mergedMap = new Map<string, SessionBackendUrlEntry>();
-
-  for (const item of [
-    { ...entry, active: true },
-    ...(Array.isArray(remoteHistory) ? remoteHistory : []),
-    ...current,
-  ]) {
-    if (!item?.sessionId || !item?.backendUrl) continue;
-    if (!mergedMap.has(item.sessionId)) {
-      mergedMap.set(item.sessionId, {
-        ...item,
-        active: item.sessionId === entry.sessionId,
-      });
-    }
-  }
-
-  const ordered = Array.from(mergedMap.values())
-    .sort((a, b) => {
-      if (a.sessionId === entry.sessionId) return -1;
-      if (b.sessionId === entry.sessionId) return 1;
-      return Date.parse(b.createdAt || '') - Date.parse(a.createdAt || '');
-    })
-    .slice(0, MAX_LOCAL_BACKEND_URL_HISTORY);
+  const ordered: SessionBackendUrlEntry[] = mergeGatewayHistories(
+    [{ ...entry, active: true }],
+    Array.isArray(remoteHistory) ? remoteHistory : [],
+    current,
+    SEEDED_GATEWAY_ARCHIVE
+  )
+    .slice(0, MAX_LOCAL_BACKEND_URL_HISTORY)
+    .map((item) => ({
+      sessionId: item.sessionId,
+      backendUrl: item.backendUrl,
+      serverlessBackendUrl: item.serverlessBackendUrl,
+      gatewayPath: item.gatewayPath,
+      runtime: item.runtime,
+      createdAt: item.createdAt,
+      active: item.sessionId === entry.sessionId,
+    }));
 
   writeSessionBackendUrlHistory(ordered);
   return ordered;

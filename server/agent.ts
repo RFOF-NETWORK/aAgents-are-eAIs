@@ -1341,6 +1341,8 @@ export async function runAAgentGeneralChat(params: {
   blockHeight?: number;
   pqcStrategy?: string;
   workspaceSummary?: string;
+  gatewayRegistrySummary?: string;
+  gatewayCount?: number;
 }): Promise<{ answer: string; usedGemini: boolean }> {
   const apiKey = getEnv('GEMINI_API_KEY');
   const prompt = params.message.trim().slice(0, 4000);
@@ -1369,8 +1371,11 @@ export async function runAAgentGeneralChat(params: {
         params.walletAddress ? `Gebundene Wallet: ${params.walletAddress}` : 'Keine User-Wallet gebunden.',
         `Aktive PQC-Strategie: ${params.pqcStrategy || 'hybrid-ml-dsa-87'} · Blockchain-Höhe: #${params.blockHeight ?? 6}.`,
         `Aktiver Chat-Fokus: ${modeDescriptions[params.focusMode] || modeDescriptions.general}.`,
+        params.gatewayRegistrySummary
+          ? `Verifizierte Gateway-History (einzige Wahrheitsquelle — niemals Links erfinden oder weglassen!):\n${params.gatewayRegistrySummary}`
+          : '',
         params.workspaceSummary ? `Workspace-Kontext:\n${params.workspaceSummary.slice(0, 1400)}` : '',
-        'Antworte präzise, klar strukturiert und auf Deutsch. Wenn der Nutzer Code anfordert, liefere sauberen, direkt verwendbaren Code. Wenn sensible Secrets erwähnt werden, weise darauf hin, dass CodeTrace sie automatisch verschleiert und in Settings speichert.',
+        'Antworte präzise, klar strukturiert und auf Deutsch. Wenn nach Gateway-Links, Sessions, URLs oder der History gefragt wird, gib exakt die verifizierten Einträge aus der Gateway-History an. Wenn sensible Secrets erwähnt werden, weise darauf hin, dass CodeTrace sie automatisch hinter AES-256-GCM Masken versiegelt.',
       ]
         .filter(Boolean)
         .join('\n');
@@ -1402,7 +1407,23 @@ export async function runAAgentGeneralChat(params: {
 
   const lower = prompt.toLowerCase();
   let answer = '';
-  if (lower.includes('wallet') || lower.includes('block') || lower.includes('hash') || lower.includes('pqc')) {
+  if (
+    lower.includes('gateway') ||
+    lower.includes('session') ||
+    lower.includes('link') ||
+    lower.includes('url') ||
+    lower.includes('history') ||
+    lower.includes('extension') ||
+    lower.includes('extention')
+  ) {
+    answer = params.gatewayRegistrySummary
+      ? [
+          `Verifizierte System-Abfrage über ext.gateways.aagent.ai.agent (${params.actorDomain} · ${params.entityType}):`,
+          params.gatewayRegistrySummary,
+          'Alle Verbindungen von System, Admin und Usern sind hinter AES-256-GCM versiegelten Masken-IDs geschützt; es werden niemals Roh-Secrets oder Tokens ausgegeben.',
+        ].join('\n\n')
+      : `Die aAgent Gateway-History Extension (ext.gateways.aagent.ai.agent) führt aktuell ${params.gatewayCount ?? 0} verifizierte, maskierte Session-Gateway-Links.`;
+  } else if (lower.includes('wallet') || lower.includes('block') || lower.includes('hash') || lower.includes('pqc')) {
     answer = [
       `Verstanden (${params.actorDomain} · Entität: ${params.entityType}).`,
       `Die System-Wallet agiert als Erweiterung „ext.wallet.aagent.ai.agent“ von aAgent auf der CodeTrace PQC-Blockchain (aktuelle Höhe: #${params.blockHeight ?? 6}, Strategie: ${params.pqcStrategy || 'hybrid-ml-dsa-87'}).`,

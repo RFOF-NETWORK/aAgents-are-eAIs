@@ -6,6 +6,7 @@ import type { ChainBlock } from '../src/types/scanner.ts';
 import { getChainLedgerStatus } from './authStore.ts';
 import { getEnv } from './env.ts';
 import { importExternalBlocksIntoFusionArchive } from './chainFusion.ts';
+import { getGatewayArchiveIndex } from './gatewayArchive.ts';
 
 export const LIVE_SAVE_INTERVAL_MS = 2 * 1000; // Every 2 seconds
 export const FAST_BACKUP_INTERVAL_MS = 2 * 60 * 1000; // Every 2 minutes
@@ -42,6 +43,9 @@ export interface ChainBackupGuaranteeStatus {
   lastDeepSnapshotAt: string | null;
   nextDeepSnapshotAt: string;
   rollingSnapshotsCount: number;
+  unlimitedHistoryEnabled: true;
+  gatewayArchiveCount: number;
+  gatewayArchiveSegments: number;
   totalRecoveredFromSnapshot: {
     mainnet: number;
     testnet: number;
@@ -73,6 +77,7 @@ const BACKUPS_DIR = path.resolve(DATA_DIR, 'backups');
 const LIVE_SAVE_FILE = path.resolve(BACKUPS_DIR, 'live_2s_latest.json');
 const CHECKPOINT_FILE = path.resolve(BACKUPS_DIR, 'checkpoint_latest.json');
 const STATE_FILE = path.resolve(BACKUPS_DIR, 'backup_state.json');
+const SNAPSHOT_MANIFEST_FILE = path.resolve(BACKUPS_DIR, 'snapshots_history.jsonl');
 
 let stateCache: PersistedBackupState | null = null;
 let started = false;
@@ -277,10 +282,28 @@ export async function runChainBackupCycle(
         const stamp = nowIso.replace(/[:.]/g, '-');
         fileName = `snapshot_${stamp}.json`;
         await atomicWriteJson(path.resolve(BACKUPS_DIR, fileName), snapshotPayload).catch(() => {});
+        // Append permanent ledger record of every snapshot ever created (unbounded history)
+        await fs.mkdir(BACKUPS_DIR, { recursive: true, mode: 0o700 }).catch(() => {});
+        const manifestEntry = {
+          tier,
+          fileName,
+          createdAt: nowIso,
+          mainnetLiveHeight: mainLive.blockHeight,
+          mainnetUnifiedHeight: mainSnapImport.status.report.unifiedGlobalHeight,
+          testnetLiveHeight: testLive.blockHeight,
+          testnetUnifiedHeight: testSnapImport.status.report.unifiedGlobalHeight,
+        };
+        await fs
+          .appendFile(SNAPSHOT_MANIFEST_FILE, `${JSON.stringify(manifestEntry)}\n`, {
+            encoding: 'utf8',
+            mode: 0o600,
+          })
+          .catch(() => {});
         state.lastDeepSnapshotAt = nowIso;
         await pruneOldDeepSnapshots();
       }
       state.lastFastCheckpointAt = nowIso;
+      const gwIndex = await getGatewayArchiveIndex().catch(() => null);
 
       // 5. Mirror compact backup metadata to Redis (never leaks URL/token)
       const redisStatus = await trySyncBackupMetaToRedis(
@@ -291,6 +314,9 @@ export async function runChainBackupCycle(
           mainnetUnifiedHeight: mainSnapImport.status.report.unifiedGlobalHeight,
           testnetLiveHeight: testLive.blockHeight,
           testnetUnifiedHeight: testSnapImport.status.report.unifiedGlobalHeight,
+          gatewayArchiveCount: gwIndex?.totalCount ?? 0,
+          gatewayArchiveSegments: gwIndex?.segmentsCount ?? 0,
+          unlimitedHistoryEnabled: true,
         },
         runtimeEnv
       );
@@ -402,8 +428,11 @@ export async function runLiveTwoSecondSave(
 }
 
 export async function getChainBackupGuaranteeStatus(): Promise<ChainBackupGuaranteeStatus> {
-  const state = await loadState();
-  const rollingSnapshotsCount = await pruneOldDeepSnapshots();
+  const [state, rollingSnapshotsCount, gwIndex] = await Promise.all([
+    loadState(),
+    pruneOldDeepSnapshots(),
+    getGatewayArchiveIndex().catch(() => null),
+  ]);
   const now = Date.now();
   const lastLiveMs = state.lastLiveSaveAt ? Date.parse(state.lastLiveSaveAt) : now;
   const lastFastMs = state.lastFastCheckpointAt ? Date.parse(state.lastFastCheckpointAt) : now;
@@ -423,6 +452,9 @@ export async function getChainBackupGuaranteeStatus(): Promise<ChainBackupGuaran
     lastDeepSnapshotAt: state.lastDeepSnapshotAt,
     nextDeepSnapshotAt: new Date(lastDeepMs + DEEP_BACKUP_INTERVAL_MS).toISOString(),
     rollingSnapshotsCount,
+    unlimitedHistoryEnabled: true,
+    gatewayArchiveCount: gwIndex?.totalCount ?? 0,
+    gatewayArchiveSegments: gwIndex?.segmentsCount ?? 0,
     totalRecoveredFromSnapshot: state.totalRecoveredFromSnapshot,
     redisMirrorStatus: state.redisMirrorStatus,
     recentRuns: state.recentRuns.slice(0, 8),

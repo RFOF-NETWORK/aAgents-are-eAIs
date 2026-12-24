@@ -1,4 +1,12 @@
 import type { AgentChatMessage, ScanResponse } from '../src/types/scanner.ts';
+import {
+  appendGatewayToUnlimitedArchive,
+  getHotGatewayWindow,
+} from './gatewayArchive.ts';
+import {
+  mergeGatewayHistories,
+  SEEDED_GATEWAY_ARCHIVE,
+} from '../shared/sessionGatewayArchive.ts';
 import { getEnv } from './env.ts';
 
 export interface ApiSessionData {
@@ -28,7 +36,7 @@ export interface IssuedSession {
   storeMode: 'shared-redis' | 'signed-memory';
 }
 
-const MAX_BACKEND_URL_HISTORY = 30;
+const HOT_BACKEND_URL_WINDOW = 50;
 let urlHistoryLoadedFromDisk = false;
 let localBackendUrlHistory: SessionBackendUrlRecord[] = [];
 
@@ -310,23 +318,38 @@ function getBackendUrlHistoryFilePath(): string | null {
 function ensureBackendUrlHistoryLoadedFromDisk(): void {
   if (urlHistoryLoadedFromDisk) return;
   urlHistoryLoadedFromDisk = true;
+  let fromDisk: SessionBackendUrlRecord[] = [];
   const filePath = getBackendUrlHistoryFilePath();
-  if (!filePath) return;
-  try {
-    if (fs.existsSync(filePath)) {
-      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown;
-      if (Array.isArray(parsed)) {
-        localBackendUrlHistory = parsed
-          .filter(
+  if (filePath) {
+    try {
+      if (fs.existsSync(filePath)) {
+        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown;
+        if (Array.isArray(parsed)) {
+          fromDisk = parsed.filter(
             (e): e is SessionBackendUrlRecord =>
-              Boolean(e && typeof e === 'object' && typeof (e as SessionBackendUrlRecord).sessionId === 'string')
-          )
-          .slice(0, MAX_BACKEND_URL_HISTORY);
+              Boolean(
+                e &&
+                  typeof e === 'object' &&
+                  typeof (e as SessionBackendUrlRecord).sessionId === 'string'
+              )
+          );
+        }
       }
+    } catch {
+      // Ignore corrupt disk cache
     }
-  } catch {
-    // Ignore corrupt disk cache
   }
+  localBackendUrlHistory = mergeGatewayHistories(fromDisk, SEEDED_GATEWAY_ARCHIVE)
+    .slice(0, HOT_BACKEND_URL_WINDOW)
+    .map((item) => ({
+      sessionId: item.sessionId,
+      backendUrl: item.backendUrl,
+      serverlessBackendUrl: item.serverlessBackendUrl,
+      gatewayPath: item.gatewayPath,
+      runtime: item.runtime === 'serverless' ? 'serverless' : 'serverfull',
+      createdAt: item.createdAt,
+      active: item.active,
+    }));
 }
 
 function persistBackendUrlHistoryToDisk(): void {
@@ -347,6 +370,22 @@ export async function getSessionBackendUrlHistory(
   runtimeEnv?: Record<string, unknown>
 ): Promise<SessionBackendUrlRecord[]> {
   ensureBackendUrlHistoryLoadedFromDisk();
+  try {
+    const hot = await getHotGatewayWindow(HOT_BACKEND_URL_WINDOW);
+    if (hot.length > 0) {
+      localBackendUrlHistory = hot.map((item) => ({
+        sessionId: item.sessionId,
+        backendUrl: item.backendUrl,
+        serverlessBackendUrl: item.serverlessBackendUrl,
+        gatewayPath: item.gatewayPath,
+        runtime: item.runtime === 'serverless' ? 'serverless' : 'serverfull',
+        createdAt: item.createdAt,
+        active: item.active,
+      }));
+    }
+  } catch {
+    // Fall back to in-memory hot window
+  }
   const redis = getRedisRestConfig(runtimeEnv);
   if (redis) {
     try {
@@ -357,13 +396,32 @@ export async function getSessionBackendUrlHistory(
         const json = (await res.json()) as { result?: string | null };
         if (json.result) {
           const parsed = JSON.parse(json.result) as SessionBackendUrlRecord[];
-          if (Array.isArray(parsed) && parsed.length >= localBackendUrlHistory.length) {
-            localBackendUrlHistory = parsed.slice(0, MAX_BACKEND_URL_HISTORY);
+          if (Array.isArray(parsed)) {
+            for (const rec of parsed) {
+              if (rec?.sessionId && rec?.backendUrl) {
+                await appendGatewayToUnlimitedArchive(rec).catch(() => {});
+              }
+            }
+            localBackendUrlHistory = mergeGatewayHistories(
+              localBackendUrlHistory,
+              parsed,
+              SEEDED_GATEWAY_ARCHIVE
+            )
+              .slice(0, HOT_BACKEND_URL_WINDOW)
+              .map((item) => ({
+                sessionId: item.sessionId,
+                backendUrl: item.backendUrl,
+                serverlessBackendUrl: item.serverlessBackendUrl,
+                gatewayPath: item.gatewayPath,
+                runtime: item.runtime === 'serverless' ? 'serverless' : 'serverfull',
+                createdAt: item.createdAt,
+                active: item.active,
+              }));
           }
         }
       }
     } catch {
-      // Fallback to local ring
+      // Fallback to local hot window
     }
   }
   return localBackendUrlHistory;
@@ -374,15 +432,29 @@ export async function recordSessionBackendUrl(
   runtimeEnv?: Record<string, unknown>
 ): Promise<SessionBackendUrlRecord[]> {
   ensureBackendUrlHistoryLoadedFromDisk();
+  // Persist permanently into the unbounded monthly-segmented JSONL archive (ZERO hard cap!)
+  await appendGatewayToUnlimitedArchive({ ...entry, active: true }).catch(() => {});
+
   const existing = await getSessionBackendUrlHistory(runtimeEnv);
   const withoutDuplicate = existing
     .filter((item) => item.sessionId !== entry.sessionId)
     .map((item) => ({ ...item, active: false }));
 
-  const next: SessionBackendUrlRecord[] = [
-    { ...entry, active: true },
-    ...withoutDuplicate,
-  ].slice(0, MAX_BACKEND_URL_HISTORY);
+  const next: SessionBackendUrlRecord[] = mergeGatewayHistories(
+    [{ ...entry, active: true }],
+    withoutDuplicate,
+    SEEDED_GATEWAY_ARCHIVE
+  )
+    .slice(0, HOT_BACKEND_URL_WINDOW)
+    .map((item) => ({
+      sessionId: item.sessionId,
+      backendUrl: item.backendUrl,
+      serverlessBackendUrl: item.serverlessBackendUrl,
+      gatewayPath: item.gatewayPath,
+      runtime: item.runtime === 'serverless' ? 'serverless' : 'serverfull',
+      createdAt: item.createdAt,
+      active: item.sessionId === entry.sessionId,
+    }));
 
   localBackendUrlHistory = next;
   persistBackendUrlHistoryToDisk();

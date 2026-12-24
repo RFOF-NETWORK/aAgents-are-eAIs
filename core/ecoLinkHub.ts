@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { AAGENT_SYSTEM_GATEWAY_EXTENSION } from '../shared/sessionGatewayArchive.ts';
 import { getChainLedgerStatus } from './authStore.ts';
 import { getChainBackupGuaranteeStatus } from './chainBackupScheduler.ts';
 import { getFusionHeights } from './chainFusion.ts';
@@ -10,6 +11,7 @@ export type EcoLinkNodeKind =
   | 'hub-serverfull'
   | 'hub-serverless'
   | 'github-pages'
+  | 'aagent-registry'
   | 'session-gateway'
   | 'login-extension';
 
@@ -137,6 +139,18 @@ function buildCoreSeedNodes(nowIso: string): EcoLinkExtensionNode[] {
       lastHeartbeatAt: nowIso,
       status: 'online',
     },
+    {
+      nodeId: AAGENT_SYSTEM_GATEWAY_EXTENSION.nodeId,
+      kind: AAGENT_SYSTEM_GATEWAY_EXTENSION.kind,
+      label: AAGENT_SYSTEM_GATEWAY_EXTENSION.label,
+      origin: AAGENT_SYSTEM_GATEWAY_EXTENSION.extensionDomain,
+      gatewayPath: AAGENT_SYSTEM_GATEWAY_EXTENSION.gatewayPath,
+      runtime: AAGENT_SYSTEM_GATEWAY_EXTENSION.runtime,
+      entryChannel: AAGENT_SYSTEM_GATEWAY_EXTENSION.entryChannel,
+      connectedAt: AAGENT_SYSTEM_GATEWAY_EXTENSION.connectedAt,
+      lastHeartbeatAt: nowIso,
+      status: 'online',
+    },
   ];
 }
 
@@ -159,11 +173,26 @@ async function loadHub(): Promise<PersistedEcoLinkHub> {
     const raw = await fs.readFile(HUB_FILE, 'utf8');
     const parsed = JSON.parse(raw) as Partial<PersistedEcoLinkHub>;
     if (parsed && parsed.version === 1 && Array.isArray(parsed.extensions)) {
+      const existingList = [...parsed.extensions];
+      if (!existingList.some((n) => n.nodeId === AAGENT_SYSTEM_GATEWAY_EXTENSION.nodeId)) {
+        existingList.push({
+          nodeId: AAGENT_SYSTEM_GATEWAY_EXTENSION.nodeId,
+          kind: AAGENT_SYSTEM_GATEWAY_EXTENSION.kind,
+          label: AAGENT_SYSTEM_GATEWAY_EXTENSION.label,
+          origin: AAGENT_SYSTEM_GATEWAY_EXTENSION.extensionDomain,
+          gatewayPath: AAGENT_SYSTEM_GATEWAY_EXTENSION.gatewayPath,
+          runtime: AAGENT_SYSTEM_GATEWAY_EXTENSION.runtime,
+          entryChannel: AAGENT_SYSTEM_GATEWAY_EXTENSION.entryChannel,
+          connectedAt: AAGENT_SYSTEM_GATEWAY_EXTENSION.connectedAt,
+          lastHeartbeatAt: nowIso,
+          status: 'online',
+        });
+      }
       hubCache = {
         version: 1,
         hubId: typeof parsed.hubId === 'string' && parsed.hubId ? parsed.hubId : 'rfof-eco-hub-main',
         updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : nowIso,
-        extensions: parsed.extensions,
+        extensions: existingList,
       };
       return hubCache;
     }
@@ -364,7 +393,11 @@ export async function pulseEcoLinkHub(runtimeEnv?: Record<string, unknown>): Pro
     const hub = await loadHub();
     let changed = false;
     for (const node of hub.extensions) {
-      if (node.nodeId === 'core-hub-serverfull' || node.nodeId === 'core-hub-serverless') {
+      if (
+        node.nodeId === 'core-hub-serverfull' ||
+        node.nodeId === 'core-hub-serverless' ||
+        node.nodeId === AAGENT_SYSTEM_GATEWAY_EXTENSION.nodeId
+      ) {
         node.lastHeartbeatAt = nowIso;
         node.status = 'online';
         changed = true;
