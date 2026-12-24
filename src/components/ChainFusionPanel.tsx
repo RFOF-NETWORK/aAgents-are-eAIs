@@ -22,6 +22,7 @@ import {
   SEEDED_GATEWAY_ARCHIVE,
   type ArchivedGatewayRecord,
 } from '../../shared/sessionGatewayArchive';
+import { PUBLIC_GLOBAL_SNAPSHOT } from '../data/publicGlobalSnapshot';
 import type { ChainNetworkId } from '../types/scanner';
 
 interface FusionSourceSummary {
@@ -196,6 +197,7 @@ export function ChainFusionPanel({
   const [gatewayHasMore, setGatewayHasMore] = useState<boolean>(false);
   const [loadingMoreGateways, setLoadingMoreGateways] = useState(false);
   const [showAllGateways, setShowAllGateways] = useState(false);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [loading, setLoading] = useState(false);
   const [busyImport, setBusyImport] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -304,9 +306,13 @@ export function ChainFusionPanel({
         })
         .catch(() => null);
     }, 2_000);
+    const epochTickTimer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1_000);
     return () => {
       window.clearInterval(timer);
       window.clearInterval(liveSaveTimer);
+      window.clearInterval(epochTickTimer);
     };
   }, [loadFusion, dualBackendConfig]);
 
@@ -369,9 +375,30 @@ export function ChainFusionPanel({
     }
   };
 
-  if (!data) {
-    return null;
-  }
+  const snapshotChain =
+    selectedNetwork === 'testnet'
+      ? PUBLIC_GLOBAL_SNAPSHOT.testnetChain
+      : PUBLIC_GLOBAL_SNAPSHOT.mainnetChain;
+  const effectiveReport = data?.report ?? {
+    network: selectedNetwork,
+    unifiedGlobalHeight: snapshotChain.blockHeight,
+    liveHeight: 0,
+    snapshotHeight: snapshotChain.blockHeight,
+    archiveHeight: snapshotChain.blockHeight,
+    uniqueRealBlocks: (snapshotChain.foundationBlocks?.length ?? 0) + (snapshotChain.blocks?.length ?? 0),
+    knownGapRanges: [] as Array<[number, number]>,
+    sources: [
+      {
+        id: 'snapshot-anchor',
+        label: 'Global-Snapshot (Statischer Mirror)',
+        blockHeight: snapshotChain.blockHeight,
+        blockCount: (snapshotChain.foundationBlocks?.length ?? 0) + (snapshotChain.blocks?.length ?? 0),
+        status: 'snapshot' as const,
+        lastTimestamp: PUBLIC_GLOBAL_SNAPSHOT.capturedAt,
+        detail: 'Cloud-Backend aktuell nicht erreichbar — GitHub Pages nutzt den eingebetteten Snapshot.',
+      },
+    ],
+  };
 
   return (
     <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -438,12 +465,12 @@ export function ChainFusionPanel({
                 Fusionierte Block-Höhe ({selectedNetwork === 'testnet' ? 'Testnet' : 'Mainnet'})
               </h3>
               <span className="text-sm font-mono font-bold text-slate-900">
-                #{data.report.unifiedGlobalHeight}
+                #{effectiveReport.unifiedGlobalHeight}
               </span>
             </div>
 
             <div className="divide-y divide-slate-100 rounded-lg border border-slate-200 bg-slate-50/50">
-              {data.report.sources.map((src) => (
+              {effectiveReport.sources.map((src) => (
                 <div key={src.id} className="px-3 py-2 flex items-start justify-between gap-3">
                   <div className="min-w-0 space-y-0.5">
                     <div className="text-xs font-medium text-slate-900">{src.label}</div>
@@ -456,10 +483,10 @@ export function ChainFusionPanel({
               ))}
             </div>
 
-            {data.report.knownGapRanges.length > 0 && (
+            {effectiveReport.knownGapRanges.length > 0 && (
               <p className="text-[11px] text-amber-800 leading-relaxed">
                 Offene Lücken (nicht erfunden):{' '}
-                {data.report.knownGapRanges
+                {effectiveReport.knownGapRanges
                   .map(([start, end]) => (start === end ? `#${start}` : `#${start}–#${end}`))
                   .join(', ')}{' '}
                 — lassen sich jederzeit über Browser-Speicher oder Backup-JSON verlustfrei auffüllen.
@@ -474,45 +501,53 @@ export function ChainFusionPanel({
                 <span>System-Versiegelte Masken-IDs</span>
               </h3>
               <span className="text-[10px] font-mono text-slate-500">
-                {data.maskedIdentity.vaultId}
+                {data?.maskedIdentity.vaultId ?? 'Offline-Mirror (geschützt)'}
               </span>
             </div>
 
-            <div className="divide-y divide-slate-100 rounded-lg border border-slate-200 bg-slate-50/50">
-              {data.maskedIdentity.slots.map((slot) => (
-                <div key={slot.key} className="px-3 py-2 flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="text-[11px] font-mono font-semibold text-slate-800 truncate">
-                      {slot.key}
+            {data ? (
+              <>
+                <div className="divide-y divide-slate-100 rounded-lg border border-slate-200 bg-slate-50/50">
+                  {data.maskedIdentity.slots.map((slot) => (
+                    <div key={slot.key} className="px-3 py-2 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-mono font-semibold text-slate-800 truncate">
+                          {slot.key}
+                        </div>
+                        <div className="text-[10px] text-slate-500">
+                          {slot.source === 'env+sealed' ? 'Env + AES-256 versiegelt' : 'System-generiert & versiegelt'}
+                        </div>
+                      </div>
+                      <span className="font-mono text-[10px] text-emerald-800 bg-emerald-50 border border-emerald-200 rounded px-2 py-0.5 shrink-0">
+                        {slot.maskId}
+                      </span>
                     </div>
-                    <div className="text-[10px] text-slate-500">
-                      {slot.source === 'env+sealed' ? 'Env + AES-256 versiegelt' : 'System-generiert & versiegelt'}
-                    </div>
-                  </div>
-                  <span className="font-mono text-[10px] text-emerald-800 bg-emerald-50 border border-emerald-200 rounded px-2 py-0.5 shrink-0">
-                    {slot.maskId}
-                  </span>
+                  ))}
                 </div>
-              ))}
-            </div>
 
-            <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 space-y-1.5">
-              <div className="text-[11px] font-medium text-slate-700 inline-flex items-center gap-1.5">
-                <ShieldCheck className="w-3.5 h-3.5 text-blue-700" aria-hidden="true" />
-                <span>Verknüpfte Account-Masken (Cloud &amp; Lokal koexistierend)</span>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                {data.maskedIdentity.accountBindings.map((acct) => (
-                  <div
-                    key={acct.userKey}
-                    className="flex items-center justify-between gap-2 text-[10px] bg-slate-50 border border-slate-100 rounded px-2 py-1"
-                  >
-                    <span className="font-semibold text-slate-800 truncate">{acct.displayName}</span>
-                    <span className="font-mono text-slate-600 shrink-0">{acct.maskedVaultId}</span>
+                <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 space-y-1.5">
+                  <div className="text-[11px] font-medium text-slate-700 inline-flex items-center gap-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5 text-blue-700" aria-hidden="true" />
+                    <span>Verknüpfte Account-Masken (Cloud &amp; Lokal koexistierend)</span>
                   </div>
-                ))}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    {data.maskedIdentity.accountBindings.map((acct) => (
+                      <div
+                        key={acct.userKey}
+                        className="flex items-center justify-between gap-2 text-[10px] bg-slate-50 border border-slate-100 rounded px-2 py-1"
+                      >
+                        <span className="font-semibold text-slate-800 truncate">{acct.displayName}</span>
+                        <span className="font-mono text-slate-600 shrink-0">{acct.maskedVaultId}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2.5 text-[11px] text-amber-900 leading-relaxed">
+                Das Live-Cloud-Backend ist auf diesem statischen Host noch nicht erreichbar (HTTP 404 bis Publish/Share im AI Studio). Es werden keine Geheimnisse oder Tokens im Browser gespeichert — der UTC-Epochen-Takt unten läuft dennoch live weiter.
               </div>
-            </div>
+            )}
           </div>
         </div>
         {backupStatus && (
@@ -554,15 +589,14 @@ export function ChainFusionPanel({
             </div>
           </div>
         )}
-        {data && (() => {
-          const plan =
-            epochSync?.epochPlan ??
-            computeCoherentEpochPlan({
-              network: selectedNetwork,
-              verifiedHeight: data.report.unifiedGlobalHeight,
-              snapshotHeight: data.report.snapshotHeight,
-              liveHeight: data.report.liveHeight,
-            });
+        {(() => {
+          const plan = computeCoherentEpochPlan({
+            network: selectedNetwork,
+            verifiedHeight: effectiveReport.unifiedGlobalHeight,
+            snapshotHeight: effectiveReport.snapshotHeight,
+            liveHeight: effectiveReport.liveHeight,
+            nowMs,
+          });
           const sharedReachable = epochSync?.sharedBackendReachable ?? false;
           const sharedStatus = epochSync?.sharedBackendHttpStatus;
           return (
@@ -603,7 +637,7 @@ export function ChainFusionPanel({
               </div>
               {!sharedReachable && (
                 <p className="text-[10px] text-slate-600 leading-relaxed">
-                  Solange die veröffentlichte Shared-App-URL noch nicht online ist (Publish/Share), zeigt die GitHub-Pages-Seite automatisch den letzten Snapshot (#{data.report.snapshotHeight}). Nach dem Veröffentlichen gleichen sich beide Ansichten über den gemeinsamen UTC-Epochen-Plan automatisch 1:1 ab.
+                  Solange die veröffentlichte Shared-App-URL noch nicht online ist (Publish/Share), zeigt die GitHub-Pages-Seite automatisch den letzten Snapshot (#{effectiveReport.snapshotHeight}). Nach dem Veröffentlichen gleichen sich beide Ansichten über den gemeinsamen UTC-Epochen-Plan automatisch 1:1 ab.
                 </p>
               )}
             </div>
