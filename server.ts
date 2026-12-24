@@ -3,6 +3,8 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { tickAutonomousSystemChain } from './core/authStore.ts';
+import { startChainBackupScheduler } from './core/chainBackupScheduler.ts';
+import { pulseEcoLinkHub } from './core/ecoLinkHub.ts';
 import { runSystemSelfUpgradeCycle } from './core/evolutionStore.ts';
 import { handleApiRequest } from './core/router.ts';
 
@@ -10,13 +12,17 @@ async function startServer() {
   const app = express();
   const port = Number(process.env.PORT) || 3000;
 
-  // Bootstrap the first 6 blocks on Mainnet & Testnet + autonomous 24/7 mining & self-upgrade evolution
+  // Start 24/7 recovery & backup guarantee (immediate + every 2 sec + every 2 min + every 6 hours)
+  startChainBackupScheduler();
+
+  // Bootstrap the first 6 blocks on Mainnet & Testnet + autonomous 24/7 mining, self-upgrade & eco-link hub pulse
   const runAutonomousPulse = () =>
     Promise.all([
       tickAutonomousSystemChain(undefined, { force: false, network: 'mainnet' }),
       tickAutonomousSystemChain(undefined, { force: false, network: 'testnet' }),
     ])
       .then(() => runSystemSelfUpgradeCycle({ trigger: 'autonomous-24-7', force: false }))
+      .then(() => pulseEcoLinkHub())
       .catch(() => null);
 
   void runAutonomousPulse();

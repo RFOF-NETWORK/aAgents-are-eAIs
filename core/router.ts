@@ -82,10 +82,28 @@ import {
   voteOnProposal,
 } from './governanceStore.ts';
 import {
+  buildSessionGatewayUrls,
   createOrResumeSession,
+  getSessionBackendUrlHistory,
   getStoreMode,
+  recordSessionBackendUrl,
   saveSessionData,
 } from './sessionStore.ts';
+import {
+  getChainFusionStatus,
+  getFusedTimelineBlocks,
+  getFusionHeights,
+  importExternalBlocksIntoFusionArchive,
+} from './chainFusion.ts';
+import {
+  getChainBackupGuaranteeStatus,
+  runChainBackupCycle,
+} from './chainBackupScheduler.ts';
+import {
+  getEcoLinkHubStatus,
+  registerEcoLinkExtension,
+} from './ecoLinkHub.ts';
+import { getMaskedRuntimeIdentity } from './systemSealedVault.ts';
 
 const ALLOWED_LANGUAGES = new Set<LanguageOption>([
   'auto',
@@ -141,7 +159,7 @@ function buildCorsHeaders(
     'Access-Control-Allow-Headers':
       'Content-Type, Authorization, X-GitHub-Token, X-Session-Token, X-Auth-Token, X-Manual-Generate',
     'Access-Control-Expose-Headers':
-      'X-Session-Token, X-Session-Id, X-Runtime-Mode, X-Session-Store',
+      'X-Session-Token, X-Session-Id, X-Runtime-Mode, X-Session-Store, X-Session-Gateway-Id',
   };
 
   if (!origin) return headers;
@@ -250,12 +268,21 @@ export async function handleApiRequest(
 ): Promise<Response> {
   const url = new URL(request.url);
   const rawPathname = url.pathname.replace(/\/+$/, '') || '/';
-  const pathname = rawPathname.replace(/^\/serverless(?=\/api(?:\/|$))/, '') || '/';
+  const strippedServerlessPath = rawPathname.replace(/^\/serverless(?=\/api(?:\/|$))/, '') || '/';
+  const gatewayMatch = strippedServerlessPath.match(
+    /^\/api\/session-gateway\/([a-zA-Z0-9_-]{8,80})(\/.*)?$/
+  );
+  const sessionGatewayId = gatewayMatch ? gatewayMatch[1] : undefined;
+  const pathname = gatewayMatch
+    ? `/api${gatewayMatch[2] && gatewayMatch[2] !== '/' ? gatewayMatch[2] : '/health'}`
+    : strippedServerlessPath;
+
   const corsHeaders = buildCorsHeaders(request, context.runtimeEnv);
   const baseHeaders: Record<string, string> = {
     ...corsHeaders,
     'X-Runtime-Mode': context.runtime,
     'X-Session-Store': getStoreMode(context.runtimeEnv),
+    ...(sessionGatewayId ? { 'X-Session-Gateway-Id': sessionGatewayId } : {}),
   };
 
   if (request.method === 'OPTIONS') {
@@ -398,17 +425,36 @@ export async function handleApiRequest(
       sharePercent: Math.round((catAgg[category].linesCount / totalLinesSafe) * 1000) / 10,
     }));
 
-    const chainTimeline = [...chain.blocks]
-      .slice(0, 24)
-      .reverse()
-      .map((b) => ({
-        index: b.index,
-        timestamp: b.timestamp,
-        actionType: b.actionType,
-        entityType: b.entityType || 'system-agent',
-        pqcStrategy: b.pqcStrategy,
-        autonomous: b.actionType === 'SYSTEM_HEARTBEAT' || b.entityType === 'system-agent',
-      }));
+    const fusedTimelineSource = await getFusedTimelineBlocks(requestedNetwork, chain.blocks);
+    const chainTimeline = fusedTimelineSource.map((b) => ({
+      index: b.index,
+      timestamp: b.timestamp,
+      actionType: b.actionType,
+      entityType: b.entityType || 'system-agent',
+      pqcStrategy: b.pqcStrategy,
+      autonomous: b.actionType === 'SYSTEM_HEARTBEAT' || b.entityType === 'system-agent',
+    }));
+
+    const fusionHeights = await getFusionHeights({
+      mainnet: chain.peerNetworkSummary?.mainnet.blockHeight ?? chain.blockHeight,
+      testnet: chain.peerNetworkSummary?.testnet.blockHeight ?? chain.blockHeight,
+    });
+    const fusedNetworks = chain.peerNetworkSummary
+      ? {
+          mainnet: {
+            ...chain.peerNetworkSummary.mainnet,
+            blockHeight: fusionHeights.mainnet.unifiedGlobalHeight,
+          },
+          testnet: {
+            ...chain.peerNetworkSummary.testnet,
+            blockHeight: fusionHeights.testnet.unifiedGlobalHeight,
+          },
+        }
+      : undefined;
+    const fusedActiveHeight =
+      requestedNetwork === 'testnet'
+        ? fusionHeights.testnet.unifiedGlobalHeight
+        : fusionHeights.mainnet.unifiedGlobalHeight;
 
     const pillarLabels: Record<SystemEvolutionPillar, string> = {
       'scanner-forensics': 'Scanner & Forensik',
@@ -427,14 +473,14 @@ export async function handleApiRequest(
       chain: {
         network: chain.network,
         chainId: chain.chainId,
-        blockHeight: chain.blockHeight,
+        blockHeight: fusedActiveHeight,
         verified: chain.verified,
         autonomousBlocksCount: chain.analytics?.autonomousBlocksCount ?? 0,
         uniqueWalletsCount: chain.analytics?.uniqueWalletsCount ?? 1,
         uniqueDomainsCount: chain.analytics?.uniqueDomainsCount ?? 1,
         meanHashEntropyBits: chain.analytics?.meanHashEntropyBits ?? 255,
         merkleIntegrityPercent: chain.analytics?.merkleIntegrityPercent ?? 100,
-        networks: chain.peerNetworkSummary,
+        networks: fusedNetworks,
         byEntity: chain.analytics?.byEntity ?? {
           'system-agent': chain.blockHeight,
           'admin-agent': 0,
@@ -1797,6 +1843,19 @@ export async function handleApiRequest(
     }
   }
 
+  if (request.method === 'GET' && pathname === '/api/sessions/urls') {
+    const backendUrlHistory = await getSessionBackendUrlHistory(context.runtimeEnv);
+    return jsonResponse(
+      {
+        runtime: context.runtime,
+        backendUrlHistory,
+        active: backendUrlHistory.find((entry) => entry.active) ?? backendUrlHistory[0] ?? null,
+      },
+      200,
+      baseHeaders
+    );
+  }
+
   if (
     (request.method === 'GET' || request.method === 'POST') &&
     pathname === '/api/sessions'
@@ -1827,9 +1886,34 @@ export async function handleApiRequest(
       context.runtime,
       context.runtimeEnv
     );
+    const gatewayUrls = buildSessionGatewayUrls(url.origin, issued.sessionId);
+    const backendUrlHistory = await recordSessionBackendUrl(
+      {
+        sessionId: issued.sessionId,
+        backendUrl: gatewayUrls.backendUrl,
+        serverlessBackendUrl: gatewayUrls.serverlessBackendUrl,
+        gatewayPath: gatewayUrls.gatewayPath,
+        runtime: context.runtime,
+        createdAt: session.createdAt,
+      },
+      context.runtimeEnv
+    );
+    void registerEcoLinkExtension(
+      {
+        origin: request.headers.get('origin') || url.origin,
+        gatewayPath: gatewayUrls.gatewayPath,
+        runtime: context.runtime,
+        entryChannel: 'session-gateway',
+        sessionId: issued.sessionId,
+      },
+      context.runtimeEnv
+    ).catch(() => {});
+
     return jsonResponse(
       {
         ...issued,
+        ...gatewayUrls,
+        backendUrlHistory,
         runtime: context.runtime,
         session: {
           sessionId: session.sessionId,
@@ -1845,6 +1929,7 @@ export async function handleApiRequest(
         ...baseHeaders,
         'X-Session-Id': issued.sessionId,
         'X-Session-Token': issued.sessionToken,
+        'X-Session-Gateway-Id': issued.sessionId,
       }
     );
   }
@@ -2341,6 +2426,141 @@ export async function handleApiRequest(
       const msg =
         err instanceof Error ? err.message : 'Repository-Status konnte nicht geprüft werden.';
       return jsonResponse({ error: msg }, 500, baseHeaders);
+    }
+  }
+
+  if (request.method === 'GET' && pathname === '/api/chain/fusion') {
+    const network = normalizeChainNetwork(url.searchParams.get('network'));
+    try {
+      const fusion = await getChainFusionStatus(network, context.runtime, context.runtimeEnv);
+      return jsonResponse(fusion, 200, baseHeaders);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Block-Fusion-Status konnte nicht ermittelt werden.';
+      return jsonResponse({ error: msg }, 500, baseHeaders);
+    }
+  }
+
+  if (request.method === 'POST' && pathname === '/api/chain/fusion/import') {
+    try {
+      const body = (await request.json().catch(() => ({}))) as {
+        network?: unknown;
+        blocks?: unknown;
+      };
+      const network = normalizeChainNetwork(
+        typeof body.network === 'string' ? body.network : 'mainnet'
+      );
+      const blocks = Array.isArray(body.blocks) ? body.blocks : [];
+      const result = await importExternalBlocksIntoFusionArchive(
+        {
+          network,
+          blocks,
+          runtime: context.runtime,
+        },
+        context.runtimeEnv
+      );
+      return jsonResponse(result, 200, baseHeaders);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Block-Fusion-Import fehlgeschlagen.';
+      return jsonResponse({ error: msg }, 400, baseHeaders);
+    }
+  }
+
+  if (request.method === 'POST' && pathname === '/api/chain/fusion/rotate-masks') {
+    const verified = await verifyAuthBearerToken(
+      extractAuthBearerToken(request),
+      context.runtimeEnv
+    );
+    if (!verified.valid || !verified.user) {
+      return jsonResponse(
+        { error: 'Anmeldung erforderlich zum Rotieren der versiegelten System-Masken.' },
+        401,
+        baseHeaders
+      );
+    }
+    const maskedIdentity = await getMaskedRuntimeIdentity(context.runtimeEnv, {
+      rotateMasks: true,
+    });
+    return jsonResponse({ maskedIdentity, runtime: context.runtime }, 200, baseHeaders);
+  }
+
+  if (request.method === 'GET' && pathname === '/api/chain/backups') {
+    try {
+      const backups = await getChainBackupGuaranteeStatus();
+      return jsonResponse({ backups, runtime: context.runtime }, 200, baseHeaders);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Backup-Status konnte nicht gelesen werden.';
+      return jsonResponse({ error: msg }, 500, baseHeaders);
+    }
+  }
+
+  if (request.method === 'POST' && pathname === '/api/chain/backups/run') {
+    const verified = await verifyAuthBearerToken(
+      extractAuthBearerToken(request),
+      context.runtimeEnv
+    );
+    if (!verified.valid || !verified.user) {
+      return jsonResponse(
+        { error: 'Anmeldung erforderlich zum manuellen Auslösen einer Sicherung.' },
+        401,
+        baseHeaders
+      );
+    }
+    const body = (await request.json().catch(() => ({}))) as { tier?: unknown };
+    const tier = body.tier === '6h-snapshot' ? '6h-snapshot' : '2m-checkpoint';
+    const record = await runChainBackupCycle(tier, context.runtimeEnv);
+    const backups = await getChainBackupGuaranteeStatus();
+    return jsonResponse({ record, backups, runtime: context.runtime }, 200, baseHeaders);
+  }
+
+  if (request.method === 'GET' && pathname === '/api/hub/extensions') {
+    try {
+      const hub = await getEcoLinkHubStatus(context.runtimeEnv);
+      return jsonResponse({ hub, runtime: context.runtime }, 200, baseHeaders);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Eco-Link-Hub-Status konnte nicht geladen werden.';
+      return jsonResponse({ error: msg }, 500, baseHeaders);
+    }
+  }
+
+  if (request.method === 'POST' && pathname === '/api/hub/extensions/register') {
+    try {
+      const body = (await request.json().catch(() => ({}))) as {
+        origin?: unknown;
+        gatewayPath?: unknown;
+        entryChannel?: unknown;
+        sessionId?: unknown;
+        label?: unknown;
+      };
+      const verified = await verifyAuthBearerToken(
+        extractAuthBearerToken(request),
+        context.runtimeEnv
+      );
+      const rawOrigin =
+        typeof body.origin === 'string' && body.origin.trim()
+          ? body.origin.trim()
+          : request.headers.get('origin') || url.origin;
+      const node = await registerEcoLinkExtension(
+        {
+          origin: rawOrigin,
+          gatewayPath: typeof body.gatewayPath === 'string' ? body.gatewayPath : '/',
+          runtime: context.runtime,
+          entryChannel: typeof body.entryChannel === 'string' ? body.entryChannel : undefined,
+          sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+          accountKey: verified.valid && verified.user ? verified.user.userKey : undefined,
+          label: typeof body.label === 'string' ? body.label : undefined,
+        },
+        context.runtimeEnv
+      );
+      const hub = await getEcoLinkHubStatus(context.runtimeEnv);
+      return jsonResponse({ node, hub, runtime: context.runtime }, 200, baseHeaders);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Extension-Knoten konnte nicht registriert werden.';
+      return jsonResponse({ error: msg }, 400, baseHeaders);
     }
   }
 

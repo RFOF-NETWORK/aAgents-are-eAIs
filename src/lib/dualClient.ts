@@ -79,11 +79,138 @@ export interface DualBackendConfig {
   authToken?: string;
 }
 
+export interface SessionBackendUrlEntry {
+  sessionId: string;
+  backendUrl: string;
+  serverlessBackendUrl: string;
+  gatewayPath: string;
+  runtime: RuntimeTarget;
+  createdAt: string;
+  active: boolean;
+}
+
 export interface SessionInitResult {
   sessionId: string;
   sessionToken: string;
   runtime: RuntimeTarget;
   storeMode: string;
+  backendUrl: string;
+  serverlessBackendUrl: string;
+  gatewayPath: string;
+  backendUrlHistory: SessionBackendUrlEntry[];
+}
+
+const BACKEND_URL_HISTORY_STORAGE_KEY = 'codetrace_session_backend_url_history_v1';
+const MAX_LOCAL_BACKEND_URL_HISTORY = 30;
+
+function stripGatewayAndServerlessSuffix(url: string): string {
+  return url
+    .replace(/\/+$/, '')
+    .replace(/\/serverless(?=\/api\/session-gateway\/|\/?$)/, '')
+    .replace(/\/api\/session-gateway\/[a-zA-Z0-9_-]{8,80}(\/.*)?$/, '')
+    .replace(/\/serverless$/, '')
+    .replace(/\/+$/, '');
+}
+
+export function buildSessionBackendUrls(
+  sessionId: string,
+  originOverride?: string
+): {
+  gatewayPath: string;
+  backendUrl: string;
+  serverlessBackendUrl: string;
+} {
+  const defaultOrigin =
+    originOverride ||
+    (typeof window !== 'undefined'
+      ? isStaticDeploymentHost()
+        ? CLOUD_BACKEND_ORIGIN
+        : window.location.origin
+      : CLOUD_BACKEND_ORIGIN);
+  const cleanOrigin = stripGatewayAndServerlessSuffix(defaultOrigin);
+  const gatewayPath = `/api/session-gateway/${sessionId}`;
+  return {
+    gatewayPath,
+    backendUrl: `${cleanOrigin}${gatewayPath}`,
+    serverlessBackendUrl: `${cleanOrigin}/serverless${gatewayPath}`,
+  };
+}
+
+export function readSessionBackendUrlHistory(): SessionBackendUrlEntry[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(BACKEND_URL_HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (e): e is SessionBackendUrlEntry =>
+          Boolean(
+            e &&
+              typeof e === 'object' &&
+              typeof (e as SessionBackendUrlEntry).sessionId === 'string' &&
+              typeof (e as SessionBackendUrlEntry).backendUrl === 'string'
+          )
+      )
+      .slice(0, MAX_LOCAL_BACKEND_URL_HISTORY);
+  } catch {
+    return [];
+  }
+}
+
+function writeSessionBackendUrlHistory(entries: SessionBackendUrlEntry[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      BACKEND_URL_HISTORY_STORAGE_KEY,
+      JSON.stringify(entries.slice(0, MAX_LOCAL_BACKEND_URL_HISTORY))
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function recordSessionBackendUrlLocally(
+  entry: Omit<SessionBackendUrlEntry, 'active'>,
+  remoteHistory?: SessionBackendUrlEntry[]
+): SessionBackendUrlEntry[] {
+  const current = readSessionBackendUrlHistory();
+  const mergedMap = new Map<string, SessionBackendUrlEntry>();
+
+  for (const item of [
+    { ...entry, active: true },
+    ...(Array.isArray(remoteHistory) ? remoteHistory : []),
+    ...current,
+  ]) {
+    if (!item?.sessionId || !item?.backendUrl) continue;
+    if (!mergedMap.has(item.sessionId)) {
+      mergedMap.set(item.sessionId, {
+        ...item,
+        active: item.sessionId === entry.sessionId,
+      });
+    }
+  }
+
+  const ordered = Array.from(mergedMap.values())
+    .sort((a, b) => {
+      if (a.sessionId === entry.sessionId) return -1;
+      if (b.sessionId === entry.sessionId) return 1;
+      return Date.parse(b.createdAt || '') - Date.parse(a.createdAt || '');
+    })
+    .slice(0, MAX_LOCAL_BACKEND_URL_HISTORY);
+
+  writeSessionBackendUrlHistory(ordered);
+  return ordered;
+}
+
+export function activateHistoryBackendUrl(sessionId: string): SessionBackendUrlEntry[] {
+  const next = readSessionBackendUrlHistory().map((item) => ({
+    ...item,
+    active: item.sessionId === sessionId,
+  }));
+  writeSessionBackendUrlHistory(next);
+  return next;
 }
 
 export function sanitizeBaseUrl(raw: string): string | null {
@@ -185,7 +312,7 @@ export function resolveCandidateBases(config: DualBackendConfig): Array<{
       // Ignore localStorage read errors
     }
   }
-  userConfiguredRemoteBase = userConfiguredRemoteBase.replace(/\/serverless$/, '');
+  userConfiguredRemoteBase = stripGatewayAndServerlessSuffix(userConfiguredRemoteBase);
   if (isIncompatibleDevOrigin(userConfiguredRemoteBase)) {
     userConfiguredRemoteBase = '';
   }
@@ -197,9 +324,8 @@ export function resolveCandidateBases(config: DualBackendConfig): Array<{
     import.meta.env &&
     typeof import.meta.env.VITE_BACKEND_API_URL === 'string'
   ) {
-    envRemoteBase = (sanitizeBaseUrl(import.meta.env.VITE_BACKEND_API_URL) || '').replace(
-      /\/serverless$/,
-      ''
+    envRemoteBase = stripGatewayAndServerlessSuffix(
+      sanitizeBaseUrl(import.meta.env.VITE_BACKEND_API_URL) || ''
     );
   }
 
@@ -265,7 +391,7 @@ export async function probeBackendHealth(rawUrl: string): Promise<{
       message: 'Bitte eine gültige https://-URL (oder http://localhost:3000) angeben.',
     };
   }
-  const normalizedBaseUrl = sanitized.replace(/\/serverless$/, '');
+  const normalizedBaseUrl = stripGatewayAndServerlessSuffix(sanitized);
   if (isIncompatibleDevOrigin(normalizedBaseUrl)) {
     return {
       ok: false,
@@ -449,18 +575,34 @@ async function withMirrorFallback<R, M = R>(
 
 export async function initOrSyncSession(
   config: DualBackendConfig,
-  options?: { forceNew?: boolean }
+  options?: { forceNew?: boolean; rotateNewSession?: boolean }
 ): Promise<SessionInitResult> {
   if (config.preference === 'offline' || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+    const newId =
+      options?.forceNew || options?.rotateNewSession
+        ? crypto.randomUUID()
+        : config.sessionId || crypto.randomUUID();
+    const urls = buildSessionBackendUrls(newId);
+    const history = recordSessionBackendUrlLocally({
+      sessionId: newId,
+      backendUrl: urls.backendUrl,
+      serverlessBackendUrl: urls.serverlessBackendUrl,
+      gatewayPath: urls.gatewayPath,
+      runtime: 'offline',
+      createdAt: new Date().toISOString(),
+    });
     return {
-      sessionId: options?.forceNew ? crypto.randomUUID() : config.sessionId || crypto.randomUUID(),
-      sessionToken: options?.forceNew ? '' : config.sessionToken,
+      sessionId: newId,
+      sessionToken: options?.forceNew || options?.rotateNewSession ? '' : config.sessionToken,
       runtime: 'offline',
       storeMode: 'browser-offline',
+      ...urls,
+      backendUrlHistory: history,
     };
   }
 
-  const effectiveConfig: DualBackendConfig = options?.forceNew
+  const creatingFresh = Boolean(options?.forceNew || options?.rotateNewSession);
+  const effectiveConfig: DualBackendConfig = creatingFresh
     ? { ...config, sessionToken: '', sessionId: '' }
     : config;
 
@@ -483,11 +625,19 @@ export async function initOrSyncSession(
       sessionId?: string;
       sessionToken?: string;
       storeMode?: string;
+      backendUrl?: string;
+      serverlessBackendUrl?: string;
+      gatewayPath?: string;
+      backendUrlHistory?: SessionBackendUrlEntry[];
       error?: string;
     }>(response, 'Session-Antwort ungültig.').catch(() => ({
       sessionId: undefined,
       sessionToken: undefined,
       storeMode: undefined,
+      backendUrl: undefined,
+      serverlessBackendUrl: undefined,
+      gatewayPath: undefined,
+      backendUrlHistory: undefined,
       error: undefined,
     }));
 
@@ -495,19 +645,56 @@ export async function initOrSyncSession(
       throw new Error(data.error || `Session-Anfrage fehlgeschlagen (${response.status}).`);
     }
 
+    const resolvedSessionId =
+      data.sessionId || sessionId || effectiveConfig.sessionId || crypto.randomUUID();
+    const fallbackUrls = buildSessionBackendUrls(resolvedSessionId);
+    const resolvedBackendUrl = data.backendUrl || fallbackUrls.backendUrl;
+    const resolvedServerlessUrl =
+      data.serverlessBackendUrl || fallbackUrls.serverlessBackendUrl;
+    const resolvedGatewayPath = data.gatewayPath || fallbackUrls.gatewayPath;
+    const history = recordSessionBackendUrlLocally(
+      {
+        sessionId: resolvedSessionId,
+        backendUrl: resolvedBackendUrl,
+        serverlessBackendUrl: resolvedServerlessUrl,
+        gatewayPath: resolvedGatewayPath,
+        runtime,
+        createdAt: new Date().toISOString(),
+      },
+      data.backendUrlHistory
+    );
+
     return {
-      sessionId: data.sessionId || sessionId || effectiveConfig.sessionId || crypto.randomUUID(),
+      sessionId: resolvedSessionId,
       sessionToken: data.sessionToken || sessionToken || effectiveConfig.sessionToken,
       runtime,
       storeMode: data.storeMode || 'signed-memory',
+      backendUrl: resolvedBackendUrl,
+      serverlessBackendUrl: resolvedServerlessUrl,
+      gatewayPath: resolvedGatewayPath,
+      backendUrlHistory: history,
     };
   } catch {
     // Graceful fallback for static mirrors or transient disconnects
+    const fallbackId = creatingFresh
+      ? crypto.randomUUID()
+      : effectiveConfig.sessionId || crypto.randomUUID();
+    const fallbackUrls = buildSessionBackendUrls(fallbackId);
+    const history = recordSessionBackendUrlLocally({
+      sessionId: fallbackId,
+      backendUrl: fallbackUrls.backendUrl,
+      serverlessBackendUrl: fallbackUrls.serverlessBackendUrl,
+      gatewayPath: fallbackUrls.gatewayPath,
+      runtime: 'offline',
+      createdAt: new Date().toISOString(),
+    });
     return {
-      sessionId: effectiveConfig.sessionId || crypto.randomUUID(),
-      sessionToken: effectiveConfig.sessionToken || '',
+      sessionId: fallbackId,
+      sessionToken: creatingFresh ? '' : effectiveConfig.sessionToken || '',
       runtime: 'offline',
       storeMode: 'browser-mirror',
+      ...fallbackUrls,
+      backendUrlHistory: history,
     };
   }
 }

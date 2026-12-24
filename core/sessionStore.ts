@@ -11,12 +11,26 @@ export interface ApiSessionData {
   chatHistory: AgentChatMessage[];
 }
 
+export interface SessionBackendUrlRecord {
+  sessionId: string;
+  backendUrl: string;
+  serverlessBackendUrl: string;
+  gatewayPath: string;
+  runtime: 'serverfull' | 'serverless';
+  createdAt: string;
+  active: boolean;
+}
+
 export interface IssuedSession {
   sessionId: string;
   sessionToken: string;
   expiresAt: string;
   storeMode: 'shared-redis' | 'signed-memory';
 }
+
+const MAX_BACKEND_URL_HISTORY = 30;
+let urlHistoryLoadedFromDisk = false;
+let localBackendUrlHistory: SessionBackendUrlRecord[] = [];
 
 // In-memory fallback map for single-instance Serverfull / local dev
 const localSessions = new Map<string, ApiSessionData>();
@@ -272,4 +286,121 @@ export async function createOrResumeSession(
       storeMode: getStoreMode(runtimeEnv),
     },
   };
+}
+
+export function buildSessionGatewayUrls(origin: string, sessionId: string): {
+  gatewayPath: string;
+  backendUrl: string;
+  serverlessBackendUrl: string;
+} {
+  const cleanOrigin = origin.replace(/\/+$/, '');
+  const gatewayPath = `/api/session-gateway/${sessionId}`;
+  return {
+    gatewayPath,
+    backendUrl: `${cleanOrigin}${gatewayPath}`,
+    serverlessBackendUrl: `${cleanOrigin}/serverless${gatewayPath}`,
+  };
+}
+
+function getBackendUrlHistoryFilePath(): string | null {
+  if (typeof process === 'undefined' || !process.versions?.node) return null;
+  return path.resolve(process.cwd(), '.codetrace-data', 'backend_url_history.json');
+}
+
+function ensureBackendUrlHistoryLoadedFromDisk(): void {
+  if (urlHistoryLoadedFromDisk) return;
+  urlHistoryLoadedFromDisk = true;
+  const filePath = getBackendUrlHistoryFilePath();
+  if (!filePath) return;
+  try {
+    if (fs.existsSync(filePath)) {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown;
+      if (Array.isArray(parsed)) {
+        localBackendUrlHistory = parsed
+          .filter(
+            (e): e is SessionBackendUrlRecord =>
+              Boolean(e && typeof e === 'object' && typeof (e as SessionBackendUrlRecord).sessionId === 'string')
+          )
+          .slice(0, MAX_BACKEND_URL_HISTORY);
+      }
+    }
+  } catch {
+    // Ignore corrupt disk cache
+  }
+}
+
+function persistBackendUrlHistoryToDisk(): void {
+  const filePath = getBackendUrlHistoryFilePath();
+  if (!filePath) return;
+  try {
+    const dir = path.dirname(filePath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    fs.writeFileSync(filePath, JSON.stringify(localBackendUrlHistory, null, 2), 'utf8');
+  } catch {
+    // Read-only runtime fallback
+  }
+}
+
+export async function getSessionBackendUrlHistory(
+  runtimeEnv?: Record<string, unknown>
+): Promise<SessionBackendUrlRecord[]> {
+  ensureBackendUrlHistoryLoadedFromDisk();
+  const redis = getRedisRestConfig(runtimeEnv);
+  if (redis) {
+    try {
+      const res = await fetch(`${redis.url}/get/${encodeURIComponent('codetrace:backend-url-history')}`, {
+        headers: { Authorization: `Bearer ${redis.token}` },
+      });
+      if (res.ok) {
+        const json = (await res.json()) as { result?: string | null };
+        if (json.result) {
+          const parsed = JSON.parse(json.result) as SessionBackendUrlRecord[];
+          if (Array.isArray(parsed) && parsed.length >= localBackendUrlHistory.length) {
+            localBackendUrlHistory = parsed.slice(0, MAX_BACKEND_URL_HISTORY);
+          }
+        }
+      }
+    } catch {
+      // Fallback to local ring
+    }
+  }
+  return localBackendUrlHistory;
+}
+
+export async function recordSessionBackendUrl(
+  entry: Omit<SessionBackendUrlRecord, 'active'>,
+  runtimeEnv?: Record<string, unknown>
+): Promise<SessionBackendUrlRecord[]> {
+  ensureBackendUrlHistoryLoadedFromDisk();
+  const existing = await getSessionBackendUrlHistory(runtimeEnv);
+  const withoutDuplicate = existing
+    .filter((item) => item.sessionId !== entry.sessionId)
+    .map((item) => ({ ...item, active: false }));
+
+  const next: SessionBackendUrlRecord[] = [
+    { ...entry, active: true },
+    ...withoutDuplicate,
+  ].slice(0, MAX_BACKEND_URL_HISTORY);
+
+  localBackendUrlHistory = next;
+  persistBackendUrlHistoryToDisk();
+
+  const redis = getRedisRestConfig(runtimeEnv);
+  if (redis) {
+    try {
+      await fetch(`${redis.url}/set/${encodeURIComponent('codetrace:backend-url-history')}`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${redis.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(next),
+      });
+    } catch {
+      // Non-fatal in hybrid mode
+    }
+  }
+  return next;
 }

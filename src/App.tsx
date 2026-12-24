@@ -86,9 +86,12 @@ import {
   updateSystemEvolutionSettingsRemote,
   verifyPasswordRecoveryRemote,
   voteOnProposalRemote,
+  activateHistoryBackendUrl,
+  readSessionBackendUrlHistory,
   type BackendPreference,
   type DualBackendConfig,
   type RuntimeTarget,
+  type SessionBackendUrlEntry,
 } from './lib/dualClient';
 import { SAMPLE_SNIPPETS } from './lib/sampleSnippets';
 import type {
@@ -284,6 +287,13 @@ export default function App() {
   const [showBackendPanel, setShowBackendPanel] = useState(false);
   const [sessionId, setSessionId] = useState('');
   const [sessionToken, setSessionToken] = useState('');
+  const [backendUrlHistory, setBackendUrlHistory] = useState<SessionBackendUrlEntry[]>(() =>
+    readSessionBackendUrlHistory()
+  );
+  const [activeSessionBackendUrl, setActiveSessionBackendUrl] = useState<string>(() => {
+    const history = readSessionBackendUrlHistory();
+    return history.find((entry) => entry.active)?.backendUrl || history[0]?.backendUrl || '';
+  });
   const [activeRuntime, setActiveRuntime] = useState<RuntimeTarget>('serverfull');
   const [sessionStoreMode, setSessionStoreMode] = useState<string>('signed-memory');
   const [isCheckingSession, setIsCheckingSession] = useState(false);
@@ -445,6 +455,8 @@ export default function App() {
         setSessionToken(res.sessionToken);
         setActiveRuntime(res.runtime);
         setSessionStoreMode(res.storeMode);
+        setActiveSessionBackendUrl(res.backendUrl);
+        setBackendUrlHistory(res.backendUrlHistory);
       })
       .catch(() => {
         if (!active) return;
@@ -877,6 +889,8 @@ export default function App() {
       setSessionToken(res.sessionToken);
       setActiveRuntime(res.runtime);
       setSessionStoreMode(res.storeMode);
+      setActiveSessionBackendUrl(res.backendUrl);
+      setBackendUrlHistory(res.backendUrlHistory);
       setBackendStatusMessage(
         `${forceNew ? 'Neue API-Session erstellt' : 'Verbunden'} über ${res.runtime} · Session ${res.sessionId.slice(0, 8)} · Speicher: ${res.storeMode}`
       );
@@ -887,6 +901,48 @@ export default function App() {
     } finally {
       setIsCheckingSession(false);
     }
+  };
+
+  const handleGenerateNewSessionUrl = async (): Promise<string> => {
+    setIsCheckingSession(true);
+    try {
+      const res = await initOrSyncSession(dualBackendConfig, { rotateNewSession: true });
+      setSessionId(res.sessionId);
+      setSessionToken(res.sessionToken);
+      setActiveRuntime(res.runtime);
+      setSessionStoreMode(res.storeMode);
+      setActiveSessionBackendUrl(res.backendUrl);
+      setBackendUrlHistory(res.backendUrlHistory);
+      setHeaderConnectMessage(
+        `Neue Session-Backend-URL generiert (${res.sessionId.slice(0, 8)} · ${res.runtime}).`
+      );
+      setTimeout(() => setHeaderConnectMessage(null), 5000);
+      return res.backendUrl;
+    } finally {
+      setIsCheckingSession(false);
+    }
+  };
+
+  const handleSelectHistoryBackendUrl = (entry: SessionBackendUrlEntry) => {
+    const nextHistory = activateHistoryBackendUrl(entry.sessionId);
+    setBackendUrlHistory(nextHistory);
+    setActiveSessionBackendUrl(entry.backendUrl);
+    if (typeof window !== 'undefined') {
+      try {
+        const parsed = new URL(entry.backendUrl);
+        if (parsed.origin === window.location.origin) {
+          window.localStorage.removeItem('codetrace_backend_api_url');
+        } else {
+          window.localStorage.setItem('codetrace_backend_api_url', parsed.origin);
+        }
+      } catch {
+        // Keep current origin setting if URL cannot be parsed
+      }
+    }
+    setHeaderConnectMessage(
+      `Session-Backend-URL ${entry.sessionId.slice(0, 8)} aus History aktiviert.`
+    );
+    setTimeout(() => setHeaderConnectMessage(null), 4000);
   };
 
   const handleSaveCustomAgent = (agent: CustomAgentProfile) => {
@@ -1204,12 +1260,32 @@ export default function App() {
     setWorkspaceHydrated(true);
 
     // Parallel auto-connect: every Login automatically synchronizes the Cloud Session (Serverfull <-> Serverless)
+    // and registers the current entry link as a live extension node of the Central Eco-Link Mesh Hub
     void initOrSyncSession(authedConfig, { forceNew: false })
       .then((sess) => {
         setSessionId(sess.sessionId);
         setSessionToken(sess.sessionToken);
         setSessionStoreMode(sess.storeMode);
         setActiveRuntime(sess.runtime);
+        setActiveSessionBackendUrl(sess.backendUrl);
+        setBackendUrlHistory(sess.backendUrlHistory);
+        void fetchWithDualFailover(
+          '/api/hub/extensions/register',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              origin: typeof window !== 'undefined' ? window.location.origin : '',
+              gatewayPath: sess.gatewayPath || '/',
+              entryChannel: entryChannel || sess.runtime,
+              sessionId: sess.sessionId,
+            }),
+          },
+          authedConfig
+        ).catch(() => {});
         setHeaderConnectMessage(
           `Verbunden & eingeloggt als ${user.displayName} (${sess.runtime.toUpperCase()} · ${sess.storeMode})`
         );
@@ -1876,6 +1952,8 @@ export default function App() {
           setSessionId(sess.sessionId);
           setSessionToken(sess.sessionToken);
           setSessionStoreMode(sess.storeMode);
+          setActiveSessionBackendUrl(sess.backendUrl);
+          setBackendUrlHistory(sess.backendUrlHistory);
         }
         if (!authUser || !workspaceHydrated) {
           await hydrateWorkspaceForAuth(res.user, existingToken);
@@ -2668,6 +2746,10 @@ export default function App() {
             selectedNetwork={selectedChainNetwork}
             onSelectNetwork={(net) => void handleSelectChainNetwork(net)}
             dualBackendConfig={dualBackendConfig}
+            activeSessionBackendUrl={activeSessionBackendUrl}
+            backendUrlHistory={backendUrlHistory}
+            onGenerateNewSessionUrl={handleGenerateNewSessionUrl}
+            onSelectHistoryBackendUrl={handleSelectHistoryBackendUrl}
           />
         ) : (
           <>

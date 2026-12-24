@@ -6,10 +6,12 @@ import {
   Copy,
   GitBranch,
   Globe,
+  History,
   KeyRound,
   Link2,
   Lock,
   LogIn,
+  RefreshCw,
   Server,
   ShieldCheck,
   UserPlus,
@@ -22,8 +24,10 @@ import {
   type BackendPreference,
   type DualBackendConfig,
   type RuntimeTarget,
+  type SessionBackendUrlEntry,
 } from '../lib/dualClient';
 import type { ChainNetworkId, EcosystemPublicStats } from '../types/scanner';
+import { ChainFusionPanel } from './ChainFusionPanel';
 import { FederationBridgePanel } from './FederationBridgePanel';
 import { LandingEcosystemCharts } from './LandingEcosystemCharts';
 
@@ -71,6 +75,10 @@ interface LandingGateViewProps {
   selectedNetwork: ChainNetworkId;
   onSelectNetwork: (network: ChainNetworkId) => void;
   dualBackendConfig: DualBackendConfig;
+  activeSessionBackendUrl: string;
+  backendUrlHistory: SessionBackendUrlEntry[];
+  onGenerateNewSessionUrl: () => Promise<string>;
+  onSelectHistoryBackendUrl: (entry: SessionBackendUrlEntry) => void;
 }
 
 export function LandingGateView({
@@ -101,6 +109,10 @@ export function LandingGateView({
   selectedNetwork,
   onSelectNetwork,
   dualBackendConfig,
+  activeSessionBackendUrl,
+  backendUrlHistory,
+  onGenerateNewSessionUrl,
+  onSelectHistoryBackendUrl,
 }: LandingGateViewProps) {
   const [heroImgFailed, setHeroImgFailed] = useState(false);
 
@@ -135,6 +147,47 @@ export function LandingGateView({
   const [backendUrlSavedNotice, setBackendUrlSavedNotice] = useState<string | null>(null);
   const [backendUrlCheckOk, setBackendUrlCheckOk] = useState<boolean | null>(null);
   const [checkingBackendUrl, setCheckingBackendUrl] = useState(false);
+  const [generatingSessionUrl, setGeneratingSessionUrl] = useState(false);
+
+  const handleCopySessionUrl = async (id: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedEntryId(id);
+      window.setTimeout(() => {
+        setCopiedEntryId((prev) => (prev === id ? null : prev));
+      }, 1800);
+    } catch {
+      // Ignore clipboard failures in restricted contexts
+    }
+  };
+
+  const handleRotateSessionUrl = async () => {
+    setGeneratingSessionUrl(true);
+    setBackendUrlSavedNotice(null);
+    try {
+      const nextUrl = await onGenerateNewSessionUrl();
+      setCustomBackendUrl(nextUrl);
+      setBackendUrlCheckOk(true);
+      setBackendUrlSavedNotice('Neue Session-Backend-URL generiert & in History gespeichert.');
+    } catch (err) {
+      setBackendUrlCheckOk(false);
+      setBackendUrlSavedNotice(
+        err instanceof Error ? err.message : 'Session-Backend-URL konnte nicht generiert werden.'
+      );
+    } finally {
+      setGeneratingSessionUrl(false);
+    }
+  };
+
+  const formatHistoryTime = (iso: string) => {
+    const parsed = Date.parse(iso);
+    if (!Number.isFinite(parsed)) return '';
+    return new Date(parsed).toLocaleTimeString('de-DE', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+  };
 
   const handleSaveCustomBackendUrl = async () => {
     if (typeof window === 'undefined') return;
@@ -1038,6 +1091,135 @@ export function LandingGateView({
                     {backendUrlSavedNotice}
                   </p>
                 )}
+
+                <div className="pt-2 border-t border-slate-100 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-800">
+                      <Link2 className="w-3.5 h-3.5 text-blue-700" aria-hidden="true" />
+                      <span>Aktive Session-Backend-URL</span>
+                    </span>
+                    <button
+                      type="button"
+                      disabled={generatingSessionUrl}
+                      onClick={() => void handleRotateSessionUrl()}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-md hover:bg-blue-100 disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <RefreshCw
+                        className={`w-3 h-3 ${generatingSessionUrl ? 'animate-spin' : ''}`}
+                        aria-hidden="true"
+                      />
+                      <span>{generatingSessionUrl ? 'Generiere...' : 'Neue Session-URL'}</span>
+                    </button>
+                  </div>
+
+                  {activeSessionBackendUrl ? (
+                    <div className="flex items-center gap-2 rounded-lg bg-slate-900 px-2.5 py-1.5 text-[11px] font-mono text-slate-100">
+                      <span className="flex-1 truncate" title={activeSessionBackendUrl}>
+                        {activeSessionBackendUrl}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopySessionUrl('active-session-url', activeSessionBackendUrl)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-sans font-medium text-slate-100 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded cursor-pointer shrink-0"
+                        title="Session-URL kopieren"
+                      >
+                        {copiedEntryId === 'active-session-url' ? (
+                          <Check className="w-3 h-3 text-emerald-400" aria-hidden="true" />
+                        ) : (
+                          <Copy className="w-3 h-3" aria-hidden="true" />
+                        )}
+                        <span>{copiedEntryId === 'active-session-url' ? 'Kopiert' : 'Copy'}</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-slate-500">
+                      Noch keine Session-URL generiert — wird beim Start oder per Klick erstellt.
+                    </p>
+                  )}
+
+                  {backendUrlHistory.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px] text-slate-600">
+                        <span className="inline-flex items-center gap-1 font-medium">
+                          <History className="w-3 h-3 text-slate-500" aria-hidden="true" />
+                          <span>Backend-URL History ({backendUrlHistory.length})</span>
+                        </span>
+                        <span className="text-[10px] text-slate-400">Alte Links bleiben abrufbar</span>
+                      </div>
+                      <ul className="max-h-36 overflow-y-auto divide-y divide-slate-100 rounded-lg border border-slate-200 bg-slate-50/70">
+                        {backendUrlHistory.map((entry) => {
+                          const isCurrent =
+                            entry.active || entry.backendUrl === activeSessionBackendUrl;
+                          const copyKey = `hist-${entry.sessionId}`;
+                          return (
+                            <li
+                              key={`${entry.sessionId}-${entry.backendUrl}`}
+                              className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]"
+                            >
+                              <div className="min-w-0 flex-1 space-y-0.5">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="font-mono font-semibold text-slate-800">
+                                    {entry.sessionId.slice(0, 8)}
+                                  </span>
+                                  <span className="text-[10px] uppercase tracking-wide text-slate-500">
+                                    {entry.runtime}
+                                  </span>
+                                  {entry.createdAt && (
+                                    <span className="text-[10px] text-slate-400">
+                                      {formatHistoryTime(entry.createdAt)}
+                                    </span>
+                                  )}
+                                  {isCurrent && (
+                                    <span className="text-[10px] font-semibold text-emerald-700">
+                                      Aktiv
+                                    </span>
+                                  )}
+                                </div>
+                                <p
+                                  className="truncate font-mono text-[10px] text-slate-600"
+                                  title={entry.backendUrl}
+                                >
+                                  {entry.backendUrl}
+                                </p>
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCopySessionUrl(copyKey, entry.backendUrl)}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium text-slate-700 bg-white border border-slate-200 rounded hover:bg-slate-100 cursor-pointer"
+                                  title="Link kopieren"
+                                >
+                                  {copiedEntryId === copyKey ? (
+                                    <Check className="w-3 h-3 text-emerald-600" aria-hidden="true" />
+                                  ) : (
+                                    <Copy className="w-3 h-3" aria-hidden="true" />
+                                  )}
+                                  <span>{copiedEntryId === copyKey ? 'OK' : 'Copy'}</span>
+                                </button>
+                                {!isCurrent && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      onSelectHistoryBackendUrl(entry);
+                                      setCustomBackendUrl(entry.backendUrl);
+                                      setBackendUrlCheckOk(true);
+                                      setBackendUrlSavedNotice(
+                                        `Vorherige Session-URL ${entry.sessionId.slice(0, 8)} aktiviert.`
+                                      );
+                                    }}
+                                    className="px-2 py-0.5 text-[10px] font-medium text-blue-700 bg-white border border-blue-200 rounded hover:bg-blue-50 cursor-pointer"
+                                  >
+                                    Nutzen
+                                  </button>
+                                )}
+                              </div>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </div>
+                  )}
+                </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -1194,7 +1376,13 @@ export function LandingGateView({
         </div>
       </section>
 
-      {/* SECTION 4: Non-Invasive Full-Stack Multi-Repo Federation Bridge */}
+      {/* SECTION 4: Global Block-History Fusion & Sealed Masked System Vault */}
+      <ChainFusionPanel
+        selectedNetwork={selectedNetwork}
+        dualBackendConfig={dualBackendConfig}
+      />
+
+      {/* SECTION 5: Non-Invasive Full-Stack Multi-Repo Federation Bridge */}
       <FederationBridgePanel config={dualBackendConfig} />
     </div>
   );
